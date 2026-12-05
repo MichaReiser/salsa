@@ -92,7 +92,7 @@ macro_rules! setup_tracked_fn {
         #[allow(clippy::needless_lifetimes)]
         $(#[$attr])*
         $vis fn $fn_name<$db_lt>(
-            $db: &$db_lt $Db,
+            $db: &$db_lt dyn $Db,
             $($input_id: $input_ty,)*
         ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
             use ::salsa::plumbing as $zalsa;
@@ -279,7 +279,7 @@ macro_rules! setup_tracked_fn {
                     }
                 }
 
-                pub fn fn_ingredient_mut(db: &mut $Db) -> &mut $zalsa::function::IngredientImpl<Self> {
+                pub fn fn_ingredient_mut(db: &mut dyn $Db) -> &mut $zalsa::function::IngredientImpl<Self> {
                     let zalsa_mut = $zalsa::Storage::zalsa_mut(db);
                     let index = zalsa_mut.lookup_jar_by_type::<$fn_name>();
                     let (ingredient, _) = zalsa_mut.lookup_ingredient_mut(index);
@@ -321,7 +321,10 @@ macro_rules! setup_tracked_fn {
                 const DEBUG_NAME: &'static str = concat!($(stringify!($self_ty), "::", )? stringify!($fn_name));
                 const PERSIST: bool = $persist;
 
-                type DbView = $Db;
+                type DbView = dyn $Db;
+                fn caster(db: &Self::DbView) -> $zalsa::Caster<Self::DbView> {
+                    <dyn $Db as $Db>::__caster(db)
+                }
 
                 type SalsaStruct<$db_lt> = $InternedData<$db_lt>;
 
@@ -361,7 +364,7 @@ macro_rules! setup_tracked_fn {
                 }
 
                 fn recover_from_cycle<$db_lt>(
-                    db: &$db_lt $Db,
+                    db: &$db_lt dyn $Db,
                     cycle: &::salsa::Cycle,
                     last_provisional_value: &Self::Output<$db_lt>,
                     value: Self::Output<$db_lt>,
@@ -472,7 +475,7 @@ macro_rules! setup_tracked_fn {
             impl $fn_name {
                 $zalsa::gate_accumulated! {
                     pub fn accumulated<$db_lt, A: ::salsa::Accumulator>(
-                        $db: &$db_lt $Db,
+                        $db: &$db_lt dyn $Db,
                         $($input_id: $interned_input_ty,)*
                     ) -> Vec<&$db_lt A> {
                         use ::salsa::plumbing as $zalsa;
@@ -490,7 +493,7 @@ macro_rules! setup_tracked_fn {
 
                 $zalsa::macro_if! { $is_specifiable =>
                     pub fn specify<$db_lt>(
-                        $db: &$db_lt $Db,
+                        $db: &$db_lt dyn $Db,
                         $($input_id: $interned_input_ty,)*
                         value: $output_ty,
                     ) {
@@ -510,7 +513,7 @@ macro_rules! setup_tracked_fn {
                     /// cancellation. If you invoke it while a snapshot exists, it
                     /// will block until that snapshot is dropped -- if that snapshot
                     /// is owned by the current thread, this could trigger deadlock.
-                    fn $setter(db: &mut $Db, value: usize) {
+                    fn $setter(db: &mut dyn $Db, value: usize) {
                         $Configuration::fn_ingredient_mut(db).set_capacity(value);
                     }
                 )?

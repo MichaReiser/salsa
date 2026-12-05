@@ -670,6 +670,9 @@ mod _memory_usage {
         const CYCLE_STRATEGY: CycleRecoveryStrategy = CycleRecoveryStrategy::Panic;
 
         type DbView = crate::Storage;
+        fn caster(_: &Self::DbView) -> crate::database::Caster<Self::DbView> {
+            |ptr| ptr
+        }
         type SalsaStruct<'db> = DummyStruct;
         type Input<'db> = ();
         type Output<'db> = NonZeroUsize;

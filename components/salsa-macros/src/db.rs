@@ -33,6 +33,33 @@ impl DbMacro {
                     #input
                 })
             }
+            syn::Item::Trait(mut input) => {
+                let name = &input.ident;
+                input.items.push(syn::parse_quote! {
+                    fn __caster(&self) -> ::salsa::plumbing::Caster<dyn #name>;
+                });
+                Ok(quote! {
+                    #input
+                    impl ::std::ops::Deref for dyn #name {
+                        type Target = ::salsa::Storage;
+                        #[inline(always)]
+                        fn deref(&self) -> &Self::Target { ::salsa::plumbing::as_storage(self) }
+                    }
+                    impl ::std::ops::DerefMut for dyn #name {
+                        #[inline(always)]
+                        fn deref_mut(&mut self) -> &mut Self::Target { ::salsa::plumbing::as_storage_mut(self) }
+                    }
+                })
+            }
+            syn::Item::Impl(mut input) => {
+                let (path, _) = input.trait_.as_ref().unwrap();
+                input.items.push(syn::parse_quote! {
+                    fn __caster(&self) -> ::salsa::plumbing::Caster<dyn #path> {
+                        |ptr| ptr.cast::<Self>()
+                    }
+                });
+                Ok(quote! { #input })
+            }
             _ => Err(syn::Error::new_spanned(
                 input,
                 "`db` must be applied to a struct, trait, or impl",
@@ -77,6 +104,7 @@ impl DbMacro {
             const _: () = {
                 use ::salsa::plumbing as #zalsa;
 
+                assert!(::std::mem::offset_of!(#db, #super_db_field_name) == 0);
                 // SAFETY:
                 // For the direct parent, it is our first field, we are `#[repr(C)]`, and we don't override `parent()` and `parent_mut()`.
                 // For an indirect ancestor, this follows transitively.

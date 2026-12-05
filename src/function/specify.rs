@@ -22,6 +22,7 @@ where
     where
         C::Input<'db>: TrackedStructInDb,
     {
+        self.caster.get_or_init(|| C::caster(db));
         let (zalsa, zalsa_local) = db.zalsas();
 
         // `specify` only works if the key is a tracked struct created in the current query.

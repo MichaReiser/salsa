@@ -55,7 +55,8 @@ pub unsafe trait Configuration: Any {
     const PERSIST: bool;
 
     /// The database that this function is associated with.
-    type DbView: crate::InheritsDb;
+    type DbView: crate::InheritsDb + ?Sized;
+    fn caster(db: &Self::DbView) -> crate::database::Caster<Self::DbView>;
 
     /// The "salsa struct type" that this function is associated with.
     /// This can be just `salsa::Id` for functions that intern their arguments
@@ -230,6 +231,7 @@ pub(crate) trait FunctionIngredient: Send + Sync {
 ///   It sets the value of the function imperatively, so that when later fetches occur, they'll return this value.
 /// * the `store` method, which can only be invoked with an `&mut` reference, and is to set input fields.
 pub struct IngredientImpl<C: Configuration> {
+    caster: std::sync::OnceLock<crate::database::Caster<C::DbView>>,
     /// The ingredient index we were assigned in the database.
     /// Used to construct `DatabaseKeyIndex` values.
     index: IngredientIndex,
@@ -276,6 +278,7 @@ where
             eviction: C::Eviction::new(eviction_capacity),
             deleted_entries: Default::default(),
             sync_table: SyncTable::new(index),
+            caster: Default::default(),
         }
     }
 
@@ -393,7 +396,7 @@ where
         revision: Revision,
     ) -> VerifyResult {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { db.downcast_unchecked() };
+        let db = unsafe { db.downcast_unchecked(*self.caster.get().expect("unregistered view")) };
         self.maybe_changed_after(db, input, revision)
     }
 
@@ -501,7 +504,7 @@ where
         crate::accumulator::accumulated_map::InputAccumulatedValues,
     ) {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { db.downcast_unchecked() };
+        let db = unsafe { db.downcast_unchecked(*self.caster.get().expect("unregistered view")) };
         self.accumulated_map(db, key_index)
     }
 

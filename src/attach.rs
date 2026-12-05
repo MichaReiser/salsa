@@ -92,3 +92,19 @@ pub fn with_attached_database<R>(op: impl FnOnce(&Storage) -> R) -> Option<R> {
         |a| a.with(op),
     )
 }
+
+#[inline]
+pub fn attach_allow_change<R>(db: &Storage, op: impl FnOnce() -> R) -> R {
+    struct Restore(Option<NonNull<Storage>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ATTACHED.with(|a| a.database.set(self.0))
+        }
+    }
+    let active = ATTACHED.with(|a| a.database.get());
+    if active == Some(NonNull::from(db)) {
+        return op();
+    }
+    let _restore = Restore(ATTACHED.with(|a| a.database.take()));
+    attach(db, op)
+}

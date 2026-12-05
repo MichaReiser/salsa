@@ -96,7 +96,7 @@ impl Macro {
             .collect::<Vec<_>>();
         let output_ty = with_db_lifetime(&self.output_ty(&db_lt, &item)?);
         let (cycle_recovery_fn, cycle_recovery_initial, cycle_recovery_strategy) =
-            self.cycle_recovery()?;
+            self.cycle_recovery(&db_lt, db_path)?;
         let is_specifiable = self.args.specify.is_some();
         let requires_salsa_value = self.args.non_salsa_values.is_none();
         let heap_size_fn = self.args.heap_size_fn.iter();
@@ -268,13 +268,33 @@ impl Macro {
         Ok(ValidFn { db_ident, db_path })
     }
 
-    fn cycle_recovery(&self) -> syn::Result<(TokenStream, TokenStream, TokenStream)> {
+    fn cycle_recovery(
+        &self,
+        lt: &syn::Lifetime,
+        path: &syn::Path,
+    ) -> syn::Result<(TokenStream, TokenStream, TokenStream)> {
+        let typed = |arg: &Option<syn::Expr>| {
+            let mut arg = arg.clone();
+            if let Some(syn::Expr::Closure(closure)) = &mut arg {
+                if let Some(first) = closure.inputs.first_mut() {
+                    if !matches!(first, syn::Pat::Type(_)) {
+                        *first = syn::Pat::Type(syn::PatType {
+                            attrs: Vec::new(),
+                            pat: Box::new(first.clone()),
+                            colon_token: Default::default(),
+                            ty: Box::new(syn::parse_quote!(&#lt dyn #path)),
+                        });
+                    }
+                }
+            }
+            arg
+        };
         // TODO should we ask the user to specify a struct that impls a trait with two methods,
         // rather than asking for two methods separately?
         match (
-            &self.args.cycle_fn,
-            &self.args.cycle_initial,
-            &self.args.cycle_result,
+            &typed(&self.args.cycle_fn),
+            &typed(&self.args.cycle_initial),
+            &typed(&self.args.cycle_result),
         ) {
             (Some(cycle_fn), Some(cycle_initial), None) => Ok((
                 quote!(((#cycle_fn))),
@@ -395,7 +415,8 @@ pub fn check_db_argument<'arg>(
                 ));
             }
 
-            let tykind_error_msg = "must have type `&Db`, where `Db` is some Salsa Database";
+            let tykind_error_msg =
+                "must have type `&dyn Db`, where `Db` is some Salsa Database trait";
 
             let syn::Type::Reference(ref_type) = &*typed.ty else {
                 return Err(syn::Error::new(typed.ty.span(), tykind_error_msg));
@@ -415,11 +436,38 @@ pub fn check_db_argument<'arg>(
                     return Err(m.span());
                 }
 
-                let syn::Type::Path(d) = &*ref_type.elem else {
+                let syn::Type::TraitObject(d) = &*ref_type.elem else {
                     return Err(ref_type.span());
                 };
 
-                Ok(&d.path)
+                if d.bounds.len() != 1 {
+                    return Err(d.span());
+                }
+
+                let syn::TypeParamBound::Trait(syn::TraitBound {
+                    paren_token,
+                    lifetimes,
+                    modifiers,
+                    maybe,
+                    path,
+                }) = &d.bounds[0]
+                else {
+                    return Err(d.span());
+                };
+
+                if let Some(p) = paren_token {
+                    return Err(p.span.open());
+                }
+
+                if modifiers.require_empty().is_err() || maybe.is_some() {
+                    return Err(d.span());
+                }
+
+                if let Some(lt) = lifetimes {
+                    return Err(lt.span());
+                }
+
+                Ok(path)
             };
 
             let db_path =

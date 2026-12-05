@@ -299,7 +299,7 @@ pub use self::active_query::Backtrace;
 pub use self::cancelled::Cancelled;
 
 pub use self::cycle::Cycle;
-pub use self::database::InheritsDb;
+pub use self::database::{Database, InheritsDb};
 pub use self::durability::Durability;
 pub use self::event::{Event, EventKind};
 pub use self::id::Id;
@@ -313,7 +313,7 @@ pub use self::salsa_value::SalsaValue;
 pub use self::storage::{Storage, StorageHandle};
 pub use self::zalsa::IngredientIndex;
 pub use self::zalsa_local::CancellationToken;
-pub use crate::attach::{attach, with_attached_database};
+pub use crate::attach::{attach, attach_allow_change, with_attached_database};
 pub use crate::interned::{HashEqLike, Lookup};
 
 pub mod prelude {
@@ -345,9 +345,9 @@ pub mod plumbing {
     pub use crate::SalsaValue;
     #[cfg(feature = "accumulator")]
     pub use crate::accumulator::Accumulator;
-    pub use crate::attach::{attach, with_attached_database};
+    pub use crate::attach::{attach, attach_allow_change, with_attached_database};
     pub use crate::cycle::CycleRecoveryStrategy;
-    pub use crate::database::InheritsDb;
+    pub use crate::database::{Caster, InheritsDb, as_storage, as_storage_mut};
     pub use crate::durability::Durability;
     pub use crate::id::{AsId, FromId, FromIdWithDb, Id};
     pub use crate::ingredient::{Ingredient, Jar, Location};

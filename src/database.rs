@@ -15,7 +15,7 @@ use crate::zalsa::Zalsa;
 /// There must be a valid instance of `From` at offset 0 of this type.
 ///
 /// You must also not override `parent()` and `parent_mut()`.
-pub unsafe trait InheritsDb<From = Storage>: Sized + 'static {
+pub unsafe trait InheritsDb<From = Storage>: 'static {
     #[inline(always)]
     fn parent(&self) -> &From {
         // SAFETY: The trait's precondition.
@@ -33,17 +33,17 @@ unsafe impl<T: 'static> InheritsDb<T> for T {}
 pub(crate) trait DatabaseExt: InheritsDb {
     #[inline(always)]
     fn storage(&self) -> &Storage {
-        self.parent()
+        as_storage(self)
     }
 
     #[inline(always)]
     fn zalsa(&self) -> &Zalsa {
-        self.parent().zalsa()
+        as_storage(self).zalsa()
     }
 
     #[inline(always)]
     fn zalsa_local(&self) -> &ZalsaLocal {
-        self.parent().zalsa_local()
+        as_storage(self).zalsa_local()
     }
 
     #[inline(always)]
@@ -51,7 +51,7 @@ pub(crate) trait DatabaseExt: InheritsDb {
         (self.zalsa(), self.zalsa_local())
     }
 }
-impl<Db: InheritsDb> DatabaseExt for Db {}
+impl<Db: InheritsDb + ?Sized> DatabaseExt for Db {}
 
 #[derive(Copy, Clone)]
 #[repr(transparent)]
@@ -61,7 +61,7 @@ pub struct RawDatabase<'db> {
     _marker: std::marker::PhantomData<&'db Storage>,
 }
 
-impl<'db, Db: InheritsDb> From<&'db Db> for RawDatabase<'db> {
+impl<'db, Db: InheritsDb + ?Sized> From<&'db Db> for RawDatabase<'db> {
     #[inline]
     fn from(db: &'db Db) -> Self {
         RawDatabase {
@@ -77,9 +77,9 @@ impl<'db> RawDatabase<'db> {
     ///
     /// The real type must be `Db` or a subtype.
     #[inline(always)]
-    pub(crate) unsafe fn downcast_unchecked<Db: InheritsDb>(self) -> &'db Db {
+    pub(crate) unsafe fn downcast_unchecked<Db: ?Sized>(self, caster: Caster<Db>) -> &'db Db {
         // SAFETY: Our precondition, and `InheritsDb`'s precondition of being at offset 0.
-        unsafe { self.ptr.cast::<Db>().as_ref() }
+        unsafe { caster(self.ptr).as_ref() }
     }
 
     #[inline(always)]
@@ -630,5 +630,43 @@ mod memory_usage {
         fn page_info_is_none_without_page_fills() {
             assert_eq!(PageInfo::from_page_fills(128, Vec::new()), None);
         }
+    }
+}
+
+pub type Caster<T> = fn(NonNull<Storage>) -> NonNull<T>;
+#[inline(always)]
+pub fn as_storage<T: InheritsDb + ?Sized>(db: &T) -> &Storage {
+    unsafe { &*(db as *const T as *const Storage) }
+}
+#[inline(always)]
+pub fn as_storage_mut<T: InheritsDb + ?Sized>(db: &mut T) -> &mut Storage {
+    unsafe { &mut *(db as *mut T as *mut Storage) }
+}
+pub trait Database: InheritsDb + std::any::Any + Send {
+    fn __caster(&self) -> Caster<dyn Database>;
+    #[inline]
+    fn attach<R>(&self, op: impl FnOnce(&Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        crate::attach(as_storage(self), || op(self))
+    }
+}
+impl Database for Storage {
+    fn __caster(&self) -> Caster<dyn Database> {
+        |p| p
+    }
+}
+impl std::ops::Deref for dyn Database {
+    type Target = Storage;
+    #[inline(always)]
+    fn deref(&self) -> &Storage {
+        as_storage(self)
+    }
+}
+impl std::ops::DerefMut for dyn Database {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Storage {
+        as_storage_mut(self)
     }
 }

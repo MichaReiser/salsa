@@ -63,6 +63,7 @@ where
         id: Id,
         slot: &MemoSlot<'db>,
     ) -> &'db Memo<C> {
+        self.caster.get_or_init(|| C::caster(db));
         loop {
             if let Some(memo) = self.fetch_cold(db, id, slot) {
                 return memo;
