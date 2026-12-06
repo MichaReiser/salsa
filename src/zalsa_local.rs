@@ -491,7 +491,7 @@ impl QueryRevisions {
 
     #[inline]
     pub(crate) fn effective_durability(&self) -> Durability {
-        self.step()
+        self.root()
             .map_or(self.durability, |s| self.durability.min(s.durability))
     }
 
@@ -504,6 +504,17 @@ impl QueryRevisions {
     /// recomputation after writes that can affect the linked history.
     pub(crate) fn can_serialize_dependencies(&self) -> bool {
         !self.is_derived_untracked() && self.step().is_none()
+    }
+
+    pub(crate) fn root(&self) -> Option<&Arc<Step>> {
+        let history = self.origin_and_extra.versioned()?;
+        Some(history.committed.get().unwrap_or(&history.step))
+    }
+
+    pub(crate) fn commit(&self, root: &Arc<Step>) {
+        if let Some(history) = self.origin_and_extra.versioned() {
+            history.committed.get_or_init(|| Arc::clone(root));
+        }
     }
 
     /// Discard dependency and output edges that a never-changing query will
@@ -592,7 +603,6 @@ impl QueryRevisionsExtra {
                 tracked_struct_ids,
                 iteration: iteration.into(),
                 cycle_converged: false,
-                repeated_promotions: 0,
                 needs_iteration: None,
             })
         };
@@ -651,8 +661,6 @@ struct QueryRevisionsExtraInner {
     /// Iteration of a nested head that returned without converging.
     /// An enclosing head normally advances it before re-entry.
     #[cfg_attr(feature = "persistence", serde(skip))]
-    repeated_promotions: u8,
-    #[cfg_attr(feature = "persistence", serde(skip))]
     needs_iteration: Option<u8>,
 }
 
@@ -665,7 +673,6 @@ impl QueryRevisionsExtraInner {
             cycle_heads: empty_cycle_heads().clone(),
             iteration: IterationStamp::default().into(),
             cycle_converged: false,
-            repeated_promotions: 0,
             needs_iteration: None,
         }
     }
@@ -679,7 +686,6 @@ impl QueryRevisionsExtraInner {
             cycle_heads,
             iteration: _,
             cycle_converged: _,
-            repeated_promotions: _,
             needs_iteration: _,
         } = self;
 
@@ -790,16 +796,6 @@ impl QueryRevisions {
         let extra = self.origin_and_extra.get_or_insert_extra();
         extra.cycle_heads = cycle_heads;
         extra.iteration = iteration.into();
-    }
-
-    pub(crate) fn set_repeated_promotions(&mut self, count: u8) {
-        self.origin_and_extra
-            .get_or_insert_extra()
-            .repeated_promotions = count;
-    }
-
-    pub(crate) fn repeated_promotions(&self) -> u8 {
-        self.extra().map_or(0, |extra| extra.repeated_promotions)
     }
 
     pub(crate) const fn cycle_converged(&self) -> bool {
@@ -1057,6 +1053,7 @@ impl OriginAndExtra {
         let allocation = Box::into_raw(Box::new(VersionedOriginAndExtra {
             extra: extra.0.unwrap_or_else(QueryRevisionsExtraInner::empty),
             step,
+            committed: std::sync::OnceLock::new(),
         }));
         Self {
             tag: OriginAndExtraTag::versioned(kind),
@@ -1360,9 +1357,10 @@ impl OriginAndExtra {
     pub(crate) fn allocation_size(&self) -> usize {
         #[cfg(feature = "salsa_unstable")]
         if let Some(history) = self.versioned() {
+            let root = history.committed.get().unwrap_or(&history.step);
             return size_of::<VersionedOriginAndExtra>()
                 + history.extra.allocation_size()
-                + crate::cycle::step::memory::size(&history.step);
+                + crate::cycle::step::memory::size(root);
         }
         let tag = self.tag.origin();
         let memory = match (self.tag.layout(), tag.kind(), tag.layout()) {
@@ -1526,10 +1524,14 @@ struct AssignedOriginAndExtra {
     index: Id,
 }
 
+/// A versioned memo retains both the direct execution and the proof of
+/// convergence. Its published step holds only a weak link back to this
+/// proof so that the historical steps cannot form an ownership cycle.
 #[repr(C)]
 struct VersionedOriginAndExtra {
     extra: QueryRevisionsExtraInner,
     step: Arc<Step>,
+    committed: std::sync::OnceLock<Arc<Step>>,
 }
 
 /// Owns one allocation containing a header followed by an inline slice:
