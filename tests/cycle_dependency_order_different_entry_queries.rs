@@ -29,8 +29,8 @@ struct StableInput {
 #[salsa::tracked(returns(copy), cycle_initial=|db, _, _| Interned::new(db, 0))]
 fn query_b(db: &dyn Database) -> Interned<'_> {
     query_c(db);
-    // Keep this value reusable so the test still covers validation ordering.
-    db.report_untracked_read();
+    // Low durability keeps the interned value reusable without forcing query_a to reexecute.
+    StableInput::get(db).value(db);
     Interned::new(db, 2)
 }
 
@@ -48,7 +48,7 @@ fn query_d<'db>(db: &'db dyn Database, _i: Interned<'db>) {
 fn the_test() {
     let mut db = ExecuteValidateLoggerDatabase::default();
     let _ = StableInput::builder(())
-        .durability(Durability::HIGH)
+        .durability(Durability::LOW)
         .new(&db);
 
     // We compute the result starting from query a...
@@ -60,8 +60,7 @@ fn the_test() {
     // ...but we now verify query_b
     query_b(&db);
 
-    // What this test captures is that `Interned(Id(c00))` must be verified **before** `query_d(Id(c00))`
-    // as we would when starting from `query_a`
+    // Validate the interned argument before `query_d`, just as when entering through `query_a`.
     db.assert_logs(expect![[r#"
         [
             "salsa_event(DidValidateInternedValue { key: query_b::interned_arguments(Id(100)), revision: R2 })",

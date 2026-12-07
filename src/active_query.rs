@@ -117,11 +117,11 @@ impl ActiveQuery {
         #[cfg(feature = "accumulator")]
         let accumulated_inputs = revisions.accumulated_including_inputs();
 
+        let is_provisional = !cycle_heads.is_empty();
         #[cfg(feature = "persistence")]
         let record_input = true;
         #[cfg(not(feature = "persistence"))]
-        let record_input =
-            revisions.durability != Durability::NEVER_CHANGE || !cycle_heads.is_empty();
+        let record_input = revisions.durability != Durability::NEVER_CHANGE || is_provisional;
         #[cfg(feature = "accumulator")]
         let record_input = record_input || accumulated_inputs.is_any();
 
@@ -129,7 +129,14 @@ impl ActiveQuery {
             self.input_outputs.insert(QueryEdge::input(input));
         }
 
-        self.cycle_heads.extend(cycle_heads);
+        if is_provisional {
+            // Untracked reads have no edges to copy when we flatten cycle dependencies.
+            // Even participants that keep their edges must inherit the flag so eviction
+            // can't cause them to recompute a different value outside the cycle.
+            self.untracked_read |= revisions.is_derived_untracked();
+            self.cycle_heads.extend(cycle_heads);
+        }
+
         #[cfg(feature = "accumulator")]
         {
             self.accumulated_inputs |= accumulated_inputs;
