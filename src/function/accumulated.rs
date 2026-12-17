@@ -16,7 +16,8 @@ where
     where
         A: accumulator::Accumulator,
     {
-        let (zalsa, zalsa_local) = db.zalsas().into_tuple();
+        let zalsas = db.zalsas();
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
 
         // NOTE: We don't have a precise way to track accumulated values at present,
         // so we report any read of them as an untracked read.
@@ -37,7 +38,7 @@ where
         let mut output = vec![];
 
         // First ensure the result is up to date
-        self.fetch(db, zalsa, zalsa_local, key);
+        self.fetch(db, zalsas, key);
 
         let db_key = self.database_key_index(key);
         let mut visited: FxHashSet<DatabaseKeyIndex> = FxHashSet::default();
@@ -111,8 +112,7 @@ where
         db: &'db C::DbView,
         key: Id,
     ) -> (Option<&'db AccumulatedMap>, InputAccumulatedValues) {
-        let (zalsa, zalsa_local) = db.zalsas().into_tuple();
-        let (memo, _) = self.refresh_memo(db, zalsa, zalsa_local, key);
+        let (memo, _) = self.refresh_memo(db, db.zalsas(), key);
         (
             memo.header.revisions.accumulated(),
             memo.header.revisions.accumulated_inputs.load(),

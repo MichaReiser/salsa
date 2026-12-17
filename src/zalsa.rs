@@ -39,6 +39,26 @@ impl<'db> Zalsas<'db> {
     pub fn into_tuple(self) -> (&'db Zalsa, &'db ZalsaLocal) {
         (self.zalsa, self.local)
     }
+
+    /// Starts unwinding the stack if the current revision is cancelled.
+    ///
+    /// This method can be called by query implementations that perform
+    /// potentially expensive computations, in order to speed up propagation of
+    /// cancellation.
+    ///
+    /// Cancellation will automatically be triggered by salsa on any query
+    /// invocation.
+    #[inline]
+    pub(crate) fn unwind_if_revision_cancelled(self) {
+        self.zalsa
+            .event(&|| crate::Event::new(crate::EventKind::WillCheckCancellation));
+        if self.local.should_trigger_local_cancellation() {
+            self.local.unwind_cancelled();
+        }
+        if self.zalsa.runtime().load_cancellation_flag() {
+            self.local.unwind_pending_write();
+        }
+    }
 }
 
 /// Internal plumbing trait.
@@ -338,25 +358,6 @@ impl Zalsa {
         self.ingredients_vec
             .iter()
             .map(|ingredient| ingredient.as_ref())
-    }
-
-    /// Starts unwinding the stack if the current revision is cancelled.
-    ///
-    /// This method can be called by query implementations that perform
-    /// potentially expensive computations, in order to speed up propagation of
-    /// cancellation.
-    ///
-    /// Cancellation will automatically be triggered by salsa on any query
-    /// invocation.
-    #[inline]
-    pub(crate) fn unwind_if_revision_cancelled(&self, zalsa_local: &ZalsaLocal) {
-        self.event(&|| crate::Event::new(crate::EventKind::WillCheckCancellation));
-        if zalsa_local.should_trigger_local_cancellation() {
-            zalsa_local.unwind_cancelled();
-        }
-        if self.runtime().load_cancellation_flag() {
-            zalsa_local.unwind_pending_write();
-        }
     }
 
     pub(crate) fn next_memo_ingredient_index(

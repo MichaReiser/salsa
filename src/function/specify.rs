@@ -21,7 +21,8 @@ where
     where
         C::Input<'db>: TrackedStructInDb,
     {
-        let (zalsa, zalsa_local) = db.zalsas().into_tuple();
+        let zalsas = db.zalsas();
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
 
         // `specify` only works if the key is a tracked struct created in the current query.
         //
@@ -61,18 +62,14 @@ where
         let database_key_index = self.database_key_index(key);
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, key);
 
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
-        let _claim_guard =
-            match self
-                .sync_table
-                .try_claim(zalsa, zalsa_local, key, Reentrancy::Deny)
-            {
-                ClaimResult::Claimed(guard) => guard,
-                ClaimResult::Running(_) | ClaimResult::Cycle { .. } => {
-                    // The one-shot query is already running and therefore wins this revision.
-                    return;
-                }
-            };
+        zalsas.unwind_if_revision_cancelled();
+        let _claim_guard = match self.sync_table.try_claim(zalsas, key, Reentrancy::Deny) {
+            ClaimResult::Claimed(guard) => guard,
+            ClaimResult::Running(_) | ClaimResult::Cycle { .. } => {
+                // The one-shot query is already running and therefore wins this revision.
+                return;
+            }
+        };
 
         // Re-read the memo after claiming the query so that no concurrent execution or
         // specification can replace it while we decide whether to keep or overwrite it.

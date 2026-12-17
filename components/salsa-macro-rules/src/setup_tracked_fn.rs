@@ -398,20 +398,16 @@ macro_rules! setup_tracked_fn {
                     $($input_id: $input_ty,)*
                 ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
                     $zalsa::attach_query($db, |zalsas| {
-                        let (zalsa, zalsa_local) = zalsas.into_tuple();
-                        let result = $zalsa::macro_if! {
-                            if $needs_interner {
-                                {
-                                    let inputs = ($($input_id),*);
-                                    let key = $zalsa::interned::IngredientImpl::<$Configuration>::intern_id(zalsas, inputs);
-                                    $Configuration::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, key)
-                                }
-                            } else {
-                                {
-                                    $Configuration::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, $zalsa::AsId::as_id(&($($input_id),*)))
-                                }
+                        let key = $zalsa::macro_if! {
+                            if $needs_interner {{
+                                let inputs = ($($input_id),*);
+                                $zalsa::interned::IngredientImpl::<$Configuration>::intern_id(zalsas, inputs)
+                            }} else {
+                                $zalsa::AsId::as_id(&($($input_id),*))
                             }
                         };
+                        let ingredient = $Configuration::fn_ingredient_($db, zalsas.zalsa());
+                        let result = ingredient.fetch($db, zalsas, key);
 
                         $zalsa::return_mode_expression!(($return_mode, __), $output_ty, result,)
                     })
