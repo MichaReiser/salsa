@@ -337,11 +337,8 @@ macro_rules! setup_tracked_struct {
                     // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                     $Db: ?Sized + $zalsa::Database,
                 {
-                    let (zalsa, zalsa_local) = db.zalsas().into_tuple();
-                    $Configuration::ingredient_(zalsa).new_struct(
-                        zalsa,zalsa_local,
-                        ($($field_id,)*)
-                    )
+                    let zalsas = db.zalsas();
+                    $Configuration::ingredient_(zalsas.zalsa()).new_struct(zalsas, ($($field_id,)*))
                 }
 
                 $(
@@ -351,8 +348,11 @@ macro_rules! setup_tracked_struct {
                         // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                         $Db: ?Sized + $zalsa::Database,
                     {
-                        let (zalsa, zalsa_local) = db.zalsas().into_tuple();
-                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::tracked_field(zalsa, zalsa_local, self, $relative_tracked_index);
+                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::tracked_field(
+                            db.zalsas(),
+                            self,
+                            $relative_tracked_index,
+                        );
                         $crate::return_mode_expression!(
                             $tracked_option,
                             $tracked_ty,

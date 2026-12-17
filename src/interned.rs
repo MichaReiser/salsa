@@ -936,9 +936,8 @@ struct IngredientInDb<'db, C: Configuration> {
 impl<'db, C: Configuration> IngredientInDb<'db, C> {
     #[inline]
     fn new(zalsas: Zalsas<'db>) -> Self {
-        let (zalsa, _) = zalsas.into_tuple();
         Self {
-            ingredient: C::ingredient(zalsa),
+            ingredient: C::ingredient(zalsas.zalsa()),
             zalsas,
         }
     }
@@ -972,8 +971,9 @@ impl<'db, C: Configuration> IngredientInDb<'db, C> {
         // a slot so that a reentrant allocation cannot select the same slot.
         let fields = key.into_owned();
 
-        let (id, value) =
-            zalsa_local.allocate(zalsa, ingredient.ingredient_index, |id| Value::<C> {
+        let (id, value) = self
+            .zalsas
+            .allocate(ingredient.ingredient_index, |id| Value::<C> {
                 shard: shard_index as u16,
                 lru: LruEntry {
                     link: LinkedListLink::new(),

@@ -26,6 +26,16 @@ pub struct Zalsas<'db> {
 
 impl<'db> Zalsas<'db> {
     #[inline]
+    pub const fn zalsa(self) -> &'db Zalsa {
+        self.zalsa
+    }
+
+    #[inline]
+    pub(crate) const fn local(self) -> &'db ZalsaLocal {
+        self.local
+    }
+
+    #[inline]
     pub fn into_tuple(self) -> (&'db Zalsa, &'db ZalsaLocal) {
         (self.zalsa, self.local)
     }

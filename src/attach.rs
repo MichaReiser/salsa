@@ -151,8 +151,7 @@ pub fn attach_query<'db, R, Db: ?Sized + Database>(
     op: impl FnOnce(Zalsas<'db>) -> R,
 ) -> R {
     let zalsas = db.zalsas();
-    let (_, local) = zalsas.into_tuple();
-    let _guard = ATTACHED.with(|a| a.attach(db, local));
+    let _guard = ATTACHED.with(|a| a.attach(db, zalsas.local()));
     op(zalsas)
 }
 
