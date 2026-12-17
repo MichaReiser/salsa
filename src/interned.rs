@@ -428,8 +428,9 @@ where
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
+        let in_db = IngredientInDb::<C>::new(zalsas);
+        let ingredient = in_db.ingredient;
         let (zalsa, zalsa_local) = zalsas.into_tuple();
-        let ingredient = C::ingredient(zalsa);
 
         // Record the current revision as active.
         let current_revision = zalsa.current_revision();
@@ -519,7 +520,7 @@ where
 
         // Check IMMORTAL explicitly so the compiler can eliminate the slot reuse path.
         if C::REVISIONS == IMMORTAL || !ingredient.revision_queue.is_primed() {
-            return ingredient.intern_id_cold(key, zalsas, shard, shard_index, hash);
+            return in_db.intern_id_cold(key, shard, shard_index, hash);
         }
 
         // Otherwise, try to reuse a stale slot.
@@ -529,7 +530,7 @@ where
             (unsafe { ingredient.find_reusable_slot(current_revision, shard) })
         else {
             // If we could not find a stale slot, we are forced to allocate a new one.
-            return ingredient.intern_id_cold(key, zalsas, shard, shard_index, hash);
+            return in_db.intern_id_cold(key, shard, shard_index, hash);
         };
 
         // Record the durability of the current query on the interned value.
@@ -618,75 +619,6 @@ where
         });
 
         slot.new_id
-    }
-
-    /// Allocate a new slot for `key` and return its ID.
-    fn intern_id_cold<'db, Key>(
-        &'db self,
-        key: Key,
-        zalsas: Zalsas<'db>,
-        shard: &mut IngredientShard,
-        shard_index: usize,
-        hash: u64,
-    ) -> crate::Id
-    where
-        Key: Hash,
-        C::Fields<'db>: HashEqLike<Key>,
-        Key: Lookup<C::Fields<'db>>,
-    {
-        let (zalsa, zalsa_local) = zalsas.into_tuple();
-        let current_revision = zalsa.current_revision();
-
-        // Record the durability of the current query on the interned value.
-        let (durability, last_interned_at) = zalsa_local
-            .active_query()
-            .map(|(_, stamp)| (stamp.durability, current_revision))
-            // If there is no active query this durability does not actually matter.
-            // `last_interned_at` needs to be `Revision::MAX`, see the `intern_access_in_different_revision` test.
-            .unwrap_or((Durability::MAX, Revision::max()));
-
-        // Converting a borrowed key can call user code. Finish before the page selects
-        // a slot so that a reentrant allocation cannot select the same slot.
-        let fields = key.into_owned();
-
-        let (id, value) = zalsa_local.allocate(zalsa, self.ingredient_index, |id| Value::<C> {
-            shard: shard_index as u16,
-            lru: LruEntry {
-                link: LinkedListLink::new(),
-                id: UnsafeCell::new(id),
-                last_interned_at: AtomicRevision::new(last_interned_at),
-            },
-            // SAFETY: We call `from_internal_data` to restore the correct lifetime before access.
-            fields: UnsafeCell::new(unsafe { self.to_internal_data(fields) }),
-            memos: UnsafeCell::new(MemoTable::default()),
-            durability: AtomicDurability::new(durability),
-        });
-
-        // Insert the newly allocated value.
-        // SAFETY: We hold this ingredient's shard lock, and `value` is the live, stable value that
-        // we just allocated in that shard.
-        unsafe { self.insert_value(shard, hash, value) };
-
-        let index = self.database_key_index(id);
-
-        // Record a dependency on the newly interned value if its slot can be reused.
-        //
-        // Note that the ID is unique to this use of the interned slot, so it seems logical to use
-        // `Revision::start()` here. However, it is possible that the ID we read is different from
-        // the previous execution of this query if the previous slot has been reused. In that case,
-        // the query has changed without a corresponding input changing. Using `current_revision`
-        // for dependencies on interned values encodes the fact that interned IDs are not stable
-        // across revisions.
-        report_tracked_read_if_reusable::<C>(zalsa_local, index, current_revision, durability);
-
-        zalsa.event(&|| {
-            Event::new(EventKind::DidInternValue {
-                key: index,
-                revision: current_revision,
-            })
-        });
-
-        id
     }
 
     /// Inserts a value into the key map and, if reusable, the LRU.
@@ -991,6 +923,94 @@ where
                 key: self.database_key_index(id),
             }
         })
+    }
+}
+
+/// An interned ingredient bound to one database handle. Its shard locks
+/// protect values in that handle's table, including when a slot is reused.
+struct IngredientInDb<'db, C: Configuration> {
+    ingredient: &'db IngredientImpl<C>,
+    zalsas: Zalsas<'db>,
+}
+
+impl<'db, C: Configuration> IngredientInDb<'db, C> {
+    #[inline]
+    fn new(zalsas: Zalsas<'db>) -> Self {
+        let (zalsa, _) = zalsas.into_tuple();
+        Self {
+            ingredient: C::ingredient(zalsa),
+            zalsas,
+        }
+    }
+
+    /// Allocate a new slot for `key` and return its ID.
+    fn intern_id_cold<Key>(
+        self,
+        key: Key,
+        shard: &mut IngredientShard,
+        shard_index: usize,
+        hash: u64,
+    ) -> crate::Id
+    where
+        Key: Hash,
+        C::Fields<'db>: HashEqLike<Key>,
+        Key: Lookup<C::Fields<'db>>,
+    {
+        let ingredient = self.ingredient;
+        let (zalsa, zalsa_local) = self.zalsas.into_tuple();
+        let current_revision = zalsa.current_revision();
+
+        // Record the durability of the current query on the interned value.
+        let (durability, last_interned_at) = zalsa_local
+            .active_query()
+            .map(|(_, stamp)| (stamp.durability, current_revision))
+            // If there is no active query this durability does not actually matter.
+            // `last_interned_at` needs to be `Revision::MAX`, see the `intern_access_in_different_revision` test.
+            .unwrap_or((Durability::MAX, Revision::max()));
+
+        // Converting a borrowed key can call user code. Finish before the page selects
+        // a slot so that a reentrant allocation cannot select the same slot.
+        let fields = key.into_owned();
+
+        let (id, value) =
+            zalsa_local.allocate(zalsa, ingredient.ingredient_index, |id| Value::<C> {
+                shard: shard_index as u16,
+                lru: LruEntry {
+                    link: LinkedListLink::new(),
+                    id: UnsafeCell::new(id),
+                    last_interned_at: AtomicRevision::new(last_interned_at),
+                },
+                // SAFETY: We call `from_internal_data` to restore the correct lifetime before access.
+                fields: UnsafeCell::new(unsafe { ingredient.to_internal_data(fields) }),
+                memos: UnsafeCell::new(MemoTable::default()),
+                durability: AtomicDurability::new(durability),
+            });
+
+        // Insert the newly allocated value.
+        // SAFETY: We hold this ingredient's shard lock, and `value` is the live, stable value that
+        // we just allocated in that shard.
+        unsafe { ingredient.insert_value(shard, hash, value) };
+
+        let index = ingredient.database_key_index(id);
+
+        // Record a dependency on the newly interned value if its slot can be reused.
+        //
+        // Note that the ID is unique to this use of the interned slot, so it seems logical to use
+        // `Revision::start()` here. However, it is possible that the ID we read is different from
+        // the previous execution of this query if the previous slot has been reused. In that case,
+        // the query has changed without a corresponding input changing. Using `current_revision`
+        // for dependencies on interned values encodes the fact that interned IDs are not stable
+        // across revisions.
+        report_tracked_read_if_reusable::<C>(zalsa_local, index, current_revision, durability);
+
+        zalsa.event(&|| {
+            Event::new(EventKind::DidInternValue {
+                key: index,
+                revision: current_revision,
+            })
+        });
+
+        id
     }
 }
 
