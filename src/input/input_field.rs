@@ -73,7 +73,7 @@ where
         edge: QueryEdge,
         serialized_edges: &mut FxIndexSet<QueryEdge>,
         _visited_edges: &mut FxHashSet<QueryEdge>,
-    ) {
+    ) -> bool {
         assert!(
             C::PERSIST,
             "the inputs of a persistable tracked function must be persistable: `{}` is not persistable",
@@ -82,6 +82,7 @@ where
 
         // Input dependencies are the leaves of the minimum dependency tree.
         serialized_edges.insert(edge);
+        true
     }
 
     fn flatten_cycle_head_dependencies(
