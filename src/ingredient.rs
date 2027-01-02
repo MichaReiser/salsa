@@ -49,6 +49,9 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     ///
     /// Note that any ingredients returned by this function must be persistable.
     ///
+    /// Returns `false` if the edges don't cover the dependency, because it has untracked reads. The
+    /// caller then has to be serialized as untracked too.
+    ///
     /// # Safety
     ///
     /// The caller must prevent database writes throughout the traversal, including query
@@ -59,7 +62,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         edge: QueryEdge,
         serialized_edges: &mut FxIndexSet<QueryEdge>,
         visited_edges: &mut FxHashSet<QueryEdge>,
-    );
+    ) -> bool;
 
     /// Returns the function-specific interface for this ingredient, if any.
     #[doc(hidden)]
