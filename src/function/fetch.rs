@@ -294,6 +294,11 @@ where
                 // Record reads on the initial memo so every query using the provisional value
                 // can link to that exact execution.
                 let active_query = zalsa_local.push_query(database_key_index);
+                // This memo replaces the last result, which the query compares its next one with.
+                // If the query unwinds, only this memo can still tell when it changed.
+                if let Some(replaced) = slot.get_erased() {
+                    replaced.header().seed_changed_at(zalsa, &active_query);
+                }
                 if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Fixpoint
                     && let Some(previous) = last_provisional_memo
                 {

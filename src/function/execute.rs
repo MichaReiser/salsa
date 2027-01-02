@@ -490,6 +490,33 @@ impl MemoHeader {
         {
             active_query.seed_iteration(&self.revisions);
         }
+
+        self.seed_changed_at(zalsa, active_query);
+    }
+
+    /// An ordinary query reads the change that invalidated its old result again. A query in a cycle
+    /// may not: what it reads also depends on where the cycle is entered, and on whether there
+    /// still is a cycle. Start from the revision of that change, so that the new result never looks
+    /// older than it.
+    #[inline]
+    pub(super) fn seed_changed_at(&self, zalsa: &Zalsa, active_query: &ActiveQueryGuard<'_>) {
+        if self.revisions.is_cyclic() {
+            self.seed_changed_at_cold(zalsa, active_query);
+        }
+    }
+
+    #[cold]
+    fn seed_changed_at_cold(&self, zalsa: &Zalsa, active_query: &ActiveQueryGuard<'_>) {
+        let changed_at = if !self.may_be_provisional() {
+            zalsa.last_changed_revision(self.revisions.durability)
+        } else if self.verified_at.load() == zalsa.current_revision() {
+            // An earlier round of this solve, or of one that was interrupted.
+            self.revisions.changed_at
+        } else {
+            // That solve replaced the last final result, so it's unknown what changed.
+            zalsa.current_revision()
+        };
+        active_query.report_changed_at(changed_at);
     }
 }
 

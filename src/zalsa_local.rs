@@ -2042,6 +2042,11 @@ impl<'me> ActiveQueryGuard<'me> {
         self.with_frame_mut(|frame| !frame.cycle_heads().is_empty())
     }
 
+    /// Makes the query's result at least as recent as `revision`.
+    pub(crate) fn report_changed_at(&self, revision: Revision) {
+        self.with_frame_mut(|frame| frame.add_changed_at(revision));
+    }
+
     pub(crate) fn take_cycle_heads(&mut self) -> CycleHeads {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
     }
