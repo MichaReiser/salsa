@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
 use crate::zalsa::{Zalsa, Zalsas};
-use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
+use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions};
 use crate::{Cancelled, Database, Id, Revision};
 
 /// Result of memo validation.
@@ -18,6 +18,13 @@ use crate::{Cancelled, Database, Id, Revision};
 pub enum VerifyResult {
     /// Memo has changed and needs to be recomputed.
     Changed,
+
+    /// Verifying a memo that came from a cycle reached a query that is already executing.
+    ///
+    /// The memo counts as changed, but don't execute its query to find out whether the value
+    /// changed. Re-executing a cycle doesn't necessarily call the same queries as in the previous
+    /// revision, so the query that is executing may no longer depend on this one.
+    Cycle,
 
     /// Memo remains valid.
     ///
@@ -88,6 +95,7 @@ where
         db: &'db C::DbView,
         id: Id,
         revision: Revision,
+        is_cycle_dependency: bool,
     ) -> VerifyResult {
         let db = QueryDb::new(db);
         let zalsa = db.zalsa();
@@ -127,6 +135,7 @@ where
                 &db,
                 self.database_key_index(id),
                 revision,
+                is_cycle_dependency,
                 &memo_slot,
             ) {
                 return result;
@@ -139,6 +148,7 @@ where
         db: &QueryDb<'_, C::DbView>,
         database_key_index: DatabaseKeyIndex,
         revision: Revision,
+        is_cycle_dependency: bool,
         memo_slot: &MemoSlot<'_>,
     ) -> Option<VerifyResult> {
         enum ColdResult<'db> {
@@ -156,12 +166,13 @@ where
             memo_slot: &MemoSlot<'db>,
             database_key_index: DatabaseKeyIndex,
             revision: Revision,
+            is_cycle_dependency: bool,
             cycle_recovery_strategy: CycleRecoveryStrategy,
         ) -> ColdResult<'db> {
             let zalsas = db.zalsas();
             // We only need to know whether the dependency may have changed.
             // If waiting for a transferred lock would deadlock, report a
-            // cycle to maybe_changed_after_cold_cycle instead of claiming it.
+            // cycle instead of claiming it.
             let claim_guard = match sync_table.try_claim(
                 zalsas,
                 database_key_index.key_index(),
@@ -173,11 +184,17 @@ where
                     return ColdResult::Retry;
                 }
                 ClaimResult::Cycle => {
-                    return ColdResult::Verified(maybe_changed_after_cold_cycle(
-                        zalsas.local(),
-                        database_key_index,
-                        cycle_recovery_strategy,
-                    ));
+                    // Without a memo from a cycle in between, the queries are certain to call each
+                    // other again. Let them execute, so that the next one can reuse their provisional
+                    // memos instead of verifying the same dependencies again.
+                    crate::tracing::debug!(
+                        "hit cycle at {database_key_index:?} in `maybe_changed_after`, returning changed",
+                    );
+                    return ColdResult::Verified(if is_cycle_dependency {
+                        VerifyResult::Cycle
+                    } else {
+                        VerifyResult::Changed
+                    });
                 }
             };
 
@@ -195,18 +212,27 @@ where
                 old_memo = old_header.tracing_debug(old_memo.has_value()),
             );
 
-            if old_header.verify_memo(
+            match old_header.verify_memo(
                 db,
                 &claim_guard,
+                is_cycle_dependency,
                 cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
                 old_memo.has_value(),
             ) {
-                return ColdResult::Verified(if old_header.revisions.changed_at > revision {
-                    VerifyResult::changed()
-                } else {
-                    VerifyResult::unchanged_for_memo(&old_header.revisions)
-                });
+                VerifyResult::Unchanged { .. } => {
+                    return ColdResult::Verified(if old_header.revisions.changed_at > revision {
+                        VerifyResult::changed()
+                    } else {
+                        VerifyResult::unchanged_for_memo(&old_header.revisions)
+                    });
+                }
+                // Executing this query now would read a provisional value of the executing query.
+                // If that query no longer depends on this one, it never iterates over the resulting
+                // provisional memo. Keep the old memo. If the query is still called, `fetch`
+                // executes it.
+                VerifyResult::Cycle => return ColdResult::Verified(VerifyResult::Cycle),
+                VerifyResult::Changed => {}
             }
 
             // If the memo is not provisional, the generic continuation can check whether it has
@@ -228,6 +254,7 @@ where
             memo_slot,
             database_key_index,
             revision,
+            is_cycle_dependency,
             C::CYCLE_STRATEGY,
         ) {
             ColdResult::Retry => None,
@@ -291,14 +318,15 @@ where
 }
 
 impl MemoHeader {
-    /// Returns whether this memo is still valid in the current revision.
+    /// Verifies whether this memo is still valid in the current revision.
     pub(super) fn verify_memo(
         &self,
         db: &QueryDb<'_, dyn Database>,
         claim_guard: &ClaimGuard<'_>,
+        is_cycle_dependency: bool,
         cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
-    ) -> bool {
+    ) -> VerifyResult {
         let zalsa = db.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
@@ -318,16 +346,16 @@ impl MemoHeader {
             )
         {
             self.update_shallow(zalsa, database_key_index, can_shallow_update);
-            true
+            VerifyResult::unchanged()
         } else {
             self.deep_verify_memo(
                 db,
                 claim_guard,
+                is_cycle_dependency,
                 cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
             )
-            .is_unchanged()
         }
     }
 
@@ -457,6 +485,7 @@ impl MemoHeader {
         &self,
         db: &QueryDb<'_, dyn Database>,
         claim_guard: &ClaimGuard<'_>,
+        is_cycle_dependency: bool,
         cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> VerifyResult {
@@ -501,8 +530,14 @@ impl MemoHeader {
 
                 let verified_at = self.verified_at.load();
 
-                let result =
-                    deep_verify_edges(db, &self.revisions, verified_at, edges, database_key_index);
+                let result = deep_verify_edges(
+                    db,
+                    &self.revisions,
+                    verified_at,
+                    edges,
+                    database_key_index,
+                    is_cycle_dependency || self.was_in_cycle(),
+                );
 
                 if result.is_unchanged() {
                     self.mark_as_verified(zalsa, database_key_index);
@@ -533,35 +568,6 @@ impl MemoHeader {
     }
 }
 
-fn maybe_changed_after_cold_cycle(
-    zalsa_local: &ZalsaLocal,
-    database_key_index: DatabaseKeyIndex,
-    cycle_recovery_strategy: CycleRecoveryStrategy,
-) -> VerifyResult {
-    match cycle_recovery_strategy {
-        CycleRecoveryStrategy::Panic => {
-            let stack = zalsa_local.query_stack_keys();
-            panic!(
-                "dependency graph cycle when validating {database_key_index:#?}, \
-                set cycle_fn/cycle_initial to fixpoint iterate.\n\
-                Query stack:\n{stack:#?}",
-            );
-        }
-        // We flatten the dependencies of queries with cycle handling that participate in a query.
-        // Verifying those queries should never result in a cycle because all function dependencies were removed.
-        // That means, if we hit this path, then some query introduced a new cycle that didn't exist
-        // in the previous revision. We have to consider this query changed so that we ultimately
-        // insert the fixpoint initial value in `fetch_cold_cycle`.
-        CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            crate::tracing::debug!(
-                "hit cycle at {database_key_index:?} in `maybe_changed_after`,  returning changed",
-            );
-
-            VerifyResult::changed()
-        }
-    }
-}
-
 #[inline]
 fn deep_verify_edges(
     db: &QueryDb<'_, dyn Database>,
@@ -569,6 +575,7 @@ fn deep_verify_edges(
     old_verified_at: Revision,
     edges: QueryEdges<'_>,
     database_key_index: DatabaseKeyIndex,
+    is_cycle_dependency: bool,
 ) -> VerifyResult {
     #[cfg(feature = "accumulator")]
     let mut inputs = InputAccumulatedValues::Empty;
@@ -583,11 +590,12 @@ fn deep_verify_edges(
         match edge.kind() {
             QueryEdgeKind::Input => {
                 let dependency_index = edge.key();
-                let input_result = dependency_index.maybe_changed_after(db, old_verified_at);
+                let input_result =
+                    dependency_index.maybe_changed_after(db, old_verified_at, is_cycle_dependency);
 
                 match input_result {
-                    VerifyResult::Changed => {
-                        return VerifyResult::changed();
+                    VerifyResult::Changed | VerifyResult::Cycle => {
+                        return input_result;
                     }
                     #[cfg(feature = "accumulator")]
                     VerifyResult::Unchanged { accumulated } => {

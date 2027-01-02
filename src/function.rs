@@ -496,10 +496,11 @@ where
         db: RawDatabase<'_>,
         input: Id,
         revision: Revision,
+        is_cycle_dependency: bool,
     ) -> VerifyResult {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
         let db = unsafe { self.db_view(db) };
-        self.maybe_changed_after(db, input, revision)
+        self.maybe_changed_after(db, input, revision, is_cycle_dependency)
     }
 
     unsafe fn collect_minimum_serialized_edges(
