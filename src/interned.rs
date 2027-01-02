@@ -1064,6 +1064,13 @@ where
         self.ingredient_index
     }
 
+    fn ready_for_validation(&self, zalsa: &Zalsa, id: Id) -> bool {
+        let value = zalsa.table().get::<Value<C>>(id);
+        value.is_validated(zalsa.current_revision())
+            // Validation prevents reuse, so the ID cannot change while we read it.
+            && value.lru.id.get() == id
+    }
+
     unsafe fn maybe_changed_after(
         &self,
         zalsa: &crate::zalsa::Zalsa,
@@ -1111,7 +1118,7 @@ where
         edge: QueryEdge,
         serialized_edges: &mut FxIndexSet<QueryEdge>,
         _visited_edges: &mut FxHashSet<QueryEdge>,
-    ) {
+    ) -> bool {
         if C::PERSIST && C::REVISIONS != IMMORTAL {
             // If the interned struct is being persisted, it may be reachable through transitive queries.
             // Additionally, interned struct dependencies are impure in that garbage collection can
@@ -1122,16 +1129,7 @@ where
         }
 
         // Otherwise, the dependency is covered by the base inputs.
-    }
-
-    fn flatten_cycle_head_dependencies(
-        &self,
-        _zalsa: &Zalsa,
-        id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        _seen: &mut FxHashSet<DatabaseKeyIndex>,
-    ) {
-        flattened_input_outputs.insert(QueryEdge::input(self.database_key_index(id)));
+        true
     }
 
     fn debug_name(&self) -> &'static str {
@@ -1249,12 +1247,19 @@ impl<C> Value<C>
 where
     C: Configuration,
 {
-    /// Assert that this slot cannot be reused while its fields or memos are borrowed.
+    /// Whether this slot cannot be reused while its fields or memos are borrowed.
     #[inline]
-    fn assert_validated(&self, current_revision: Revision) {
+    fn is_validated(&self, current_revision: Revision) -> bool {
         // Either acquire load independently establishes that initialization and memo cleanup
         // finished: a current revision prevents reuse until the next revision, and a
         // non-reusable durability prevents reuse permanently. No atomic snapshot is needed.
+        C::REVISIONS == IMMORTAL
+            || self.lru.last_interned_at.load() >= current_revision
+            || !is_reusable::<C>(self.durability.load())
+    }
+
+    #[inline]
+    fn assert_validated(&self, current_revision: Revision) {
         if C::REVISIONS != IMMORTAL
             && self.lru.last_interned_at.load() < current_revision
             && is_reusable::<C>(self.durability.load())

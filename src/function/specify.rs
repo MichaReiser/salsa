@@ -2,6 +2,7 @@
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::active_query::CompletedQuery;
 use crate::attach::QueryDb;
+use crate::cycle::IterationStamp;
 use crate::function::memo::Memo;
 use crate::function::sync::{ClaimResult, Reentrancy};
 use crate::function::{Configuration, IngredientImpl};
@@ -40,7 +41,9 @@ where
         //
         // Now, if We invoke Q3 first, We get one result for Q2, but if We invoke Q4 first, We get a different value. That's no good.
         let input_key = <C::Input<'db>>::database_key_index(zalsa, key);
-        let (active_query_key, current_deps, cycle_heads) = zalsa_local.specify_context(input_key);
+        let revision = zalsa.current_revision();
+        let (active_query_key, current_deps, cycle_heads) =
+            zalsa_local.specify_context(input_key, revision);
 
         // Subtle: we treat the "input" to a set query as if it were
         // volatile.
@@ -61,7 +64,6 @@ where
         // - a result that is verified in the current revision, because it was set, which will use the set value
         // - a result that is NOT verified and has untracked inputs, which will re-execute (and likely panic)
 
-        let revision = zalsa.current_revision();
         let database_key_index = ingredient.database_key_index(key);
 
         zalsas.unwind_if_revision_cancelled();
@@ -117,7 +119,7 @@ where
             // Assigned memos aren't cycle heads, so only their inherited head stamps matter.
             completed_query
                 .revisions
-                .set_cycle_heads(cycle_heads, Default::default());
+                .set_cycle_heads(cycle_heads, IterationStamp::default());
         }
 
         if let Some(old_memo) = old_memo {

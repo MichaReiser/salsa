@@ -139,6 +139,25 @@ impl AtomicRevision {
     pub fn store(&self, r: Revision) {
         self.data.store(r.as_usize(), Ordering::Release);
     }
+
+    /// Stores `f(current)`. Returns `false` if that is `None`.
+    pub(crate) fn update(&self, mut f: impl FnMut(Revision) -> Option<Revision>) -> bool {
+        let mut current = self.load();
+        loop {
+            let Some(new) = f(current) else {
+                return false;
+            };
+            match self.data.compare_exchange(
+                current.as_usize(),
+                new.as_usize(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(data) => current = Revision::from(data),
+            }
+        }
+    }
 }
 
 impl Clone for AtomicRevision {

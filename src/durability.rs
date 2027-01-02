@@ -127,8 +127,11 @@ impl Default for Durability {
     }
 }
 
-/// Durability published to readers without taking the interned shard lock.
-pub(crate) struct AtomicDurability(AtomicU8);
+/// Durability that can change while others read it.
+pub(crate) struct AtomicDurability(
+    // Safety invariant: a discriminant of `DurabilityVal`.
+    AtomicU8,
+);
 
 impl AtomicDurability {
     pub(crate) fn new(durability: Durability) -> Self {
@@ -137,10 +140,27 @@ impl AtomicDurability {
 
     #[inline]
     pub(crate) fn load(&self) -> Durability {
-        Durability(DurabilityVal::from(self.0.load(Ordering::Acquire)))
+        let value = self.0.load(Ordering::Acquire);
+        // SAFETY: By the invariant of the field, `value` is a discriminant of `DurabilityVal`, whose
+        // greatest is `NeverChange`.
+        unsafe { std::hint::assert_unchecked(value <= DurabilityVal::NeverChange as u8) };
+        Durability(DurabilityVal::from(value))
     }
 
     pub(crate) fn store(&self, durability: Durability) {
         self.0.store(durability.0 as u8, Ordering::Release);
+    }
+}
+
+impl From<Durability> for AtomicDurability {
+    #[inline]
+    fn from(durability: Durability) -> Self {
+        Self::new(durability)
+    }
+}
+
+impl std::fmt::Debug for AtomicDurability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.load().fmt(f)
     }
 }
