@@ -30,6 +30,10 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
 
     /// Has the value for `input` in this ingredient changed after `revision`?
     ///
+    /// `is_cycle_dependency` is `true` if the memo that's being verified came from a cycle, or if its
+    /// query was itself reached by verifying such a memo. Re-executing a cycle doesn't necessarily
+    /// call the same queries again, see [`VerifyResult::Cycle`].
+    ///
     /// # Safety
     ///
     /// The passed in database needs to be the same one that the ingredient was created with.
@@ -39,6 +43,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         db: RawDatabase<'_>,
         input: Id,
         revision: Revision,
+        is_cycle_dependency: bool,
     ) -> VerifyResult;
 
     /// Collects the minimum edges necessary to serialize a given dependency edge on this ingredient,

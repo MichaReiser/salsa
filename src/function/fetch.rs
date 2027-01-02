@@ -136,6 +136,7 @@ where
                 .verify_memo(
                     &db.as_dyn_database(),
                     &claim_guard,
+                    false,
                     C::CYCLE_STRATEGY,
                     #[cfg(feature = "detailed-trace")]
                     true,

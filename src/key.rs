@@ -38,6 +38,7 @@ impl DatabaseKeyIndex {
         &self,
         db: &QueryDb<'_, dyn Database>,
         last_verified_at: crate::Revision,
+        is_cycle_dependency: bool,
     ) -> VerifyResult {
         let zalsa = db.zalsa();
         let ingredient = zalsa.lookup_ingredient(self.ingredient_index());
@@ -49,6 +50,7 @@ impl DatabaseKeyIndex {
                 db.view().into(),
                 self.key_index(),
                 last_verified_at,
+                is_cycle_dependency,
             )
         }
     }

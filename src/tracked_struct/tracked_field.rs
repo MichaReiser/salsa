@@ -67,6 +67,7 @@ where
         _db: crate::database::RawDatabase<'_>,
         input: Id,
         revision: crate::Revision,
+        _is_cycle_dependency: bool,
     ) -> VerifyResult {
         let data = <super::IngredientImpl<C>>::data_raw(zalsa.table(), input);
         // SAFETY: The table checks the slot's type and initialization.

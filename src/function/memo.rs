@@ -230,6 +230,13 @@ impl MemoHeader {
         !self.revisions.cycle_heads().is_empty()
     }
 
+    /// Returns `true` if this memo came from a cycle, either as a cycle participant or as a cycle head.
+    #[inline]
+    pub(super) fn was_in_cycle(&self) -> bool {
+        // The outermost cycle head has no cycle heads, but it always iterated at least once.
+        self.was_cycle_participant() || !self.revisions.iteration().is_initial_iteration()
+    }
+
     /// Mark memo as having been verified in the `revision_now`, which should
     /// be the current revision.
     /// The caller is responsible to update the memo's `accumulated` state if their accumulated
