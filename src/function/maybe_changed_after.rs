@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
 use crate::zalsa::{Zalsa, Zalsas};
-use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
+use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions};
 use crate::{Cancelled, Database, Id, Revision};
 
 /// Result of memo validation.
@@ -167,7 +167,7 @@ where
             let zalsas = db.zalsas();
             // We only need to know whether the dependency may have changed.
             // If waiting for a transferred lock would deadlock, report a
-            // cycle to maybe_changed_after_cold_cycle instead of claiming it.
+            // cycle instead of claiming it.
             let claim_guard = match sync_table.try_claim(
                 zalsas,
                 database_key_index.key_index(),
@@ -179,11 +179,13 @@ where
                     return ColdResult::Retry;
                 }
                 ClaimResult::Cycle => {
-                    return ColdResult::Verified(maybe_changed_after_cold_cycle(
-                        zalsas.local(),
-                        database_key_index,
-                        cycle_recovery_strategy,
-                    ));
+                    // The cycle may only exist because of a dependency from a previous revision. Count
+                    // the memo as changed. If the cycle still exists, `fetch_cold_cycle` handles it
+                    // once the caller executes.
+                    crate::tracing::debug!(
+                        "hit cycle at {database_key_index:?} in `maybe_changed_after`, returning changed",
+                    );
+                    return ColdResult::Verified(VerifyResult::Cycle);
                 }
             };
 
@@ -542,35 +544,6 @@ impl MemoHeader {
                 // Untracked inputs? Have to assume that it changed.
                 VerifyResult::changed()
             }
-        }
-    }
-}
-
-fn maybe_changed_after_cold_cycle(
-    zalsa_local: &ZalsaLocal,
-    database_key_index: DatabaseKeyIndex,
-    cycle_recovery_strategy: CycleRecoveryStrategy,
-) -> VerifyResult {
-    match cycle_recovery_strategy {
-        CycleRecoveryStrategy::Panic => {
-            let stack = zalsa_local.query_stack_keys();
-            panic!(
-                "dependency graph cycle when validating {database_key_index:#?}, \
-                set cycle_fn/cycle_initial to fixpoint iterate.\n\
-                Query stack:\n{stack:#?}",
-            );
-        }
-        // We flatten the dependencies of queries with cycle handling that participate in a query.
-        // Verifying those queries should never result in a cycle because all function dependencies were removed.
-        // That means, if we hit this path, then some query introduced a new cycle that didn't exist
-        // in the previous revision. We have to consider this query changed so that, if the cycle
-        // still exists, we ultimately insert the fixpoint initial value in `fetch_cold_cycle`.
-        CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            crate::tracing::debug!(
-                "hit cycle at {database_key_index:?} in `maybe_changed_after`,  returning changed",
-            );
-
-            VerifyResult::Cycle
         }
     }
 }
