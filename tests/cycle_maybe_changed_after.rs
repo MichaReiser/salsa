@@ -179,3 +179,48 @@ fn nested_cycle_fewer_dependencies_in_first_iteration() {
         assert_eq!(result, 8);
     }
 }
+
+/// `right`'s memo from the first revision depends on `participant`, which calls `outer`. After the
+/// change, `outer` calls `right`, but `right` doesn't call `participant` anymore. Verifying `right`
+/// must not execute `participant`, because it would read `outer`'s initial value, and `outer` never
+/// iterates over `participant`.
+#[test_log::test]
+fn old_dependency_on_executing_query() {
+    #[salsa::input]
+    struct Input {
+        #[returns(copy)]
+        enabled: bool,
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| false)]
+    fn outer(db: &dyn Database, input: Input) -> bool {
+        !input.enabled(db) || right(db, input)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| false)]
+    fn left(db: &dyn Database, input: Input) -> bool {
+        right(db, input);
+        true
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| false)]
+    fn right(db: &dyn Database, input: Input) -> bool {
+        left(db, input) || participant(db, input)
+    }
+
+    #[salsa::tracked(returns(copy))]
+    fn participant(db: &dyn Database, input: Input) -> bool {
+        outer(db, input)
+    }
+
+    let mut db = EventLoggerDatabase::default();
+    let input = Input::new(&db, false);
+
+    // `left`'s initial value is `false`, so `right` calls `participant` in the first iteration.
+    assert!(left(&db, input));
+
+    input.set_enabled(&mut db).to(true);
+
+    assert!(outer(&db, input));
+    assert!(participant(&db, input));
+}

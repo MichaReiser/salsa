@@ -131,13 +131,16 @@ where
 
         if let Some(old_memo) = opt_old_memo
             && old_memo.value.is_some()
-            && old_memo.header.verify_memo(
-                &db.as_dyn_database(),
-                &claim_guard,
-                C::CYCLE_STRATEGY,
-                #[cfg(feature = "detailed-trace")]
-                true,
-            )
+            && old_memo
+                .header
+                .verify_memo(
+                    &db.as_dyn_database(),
+                    &claim_guard,
+                    C::CYCLE_STRATEGY,
+                    #[cfg(feature = "detailed-trace")]
+                    true,
+                )
+                .is_unchanged()
         {
             claim_guard.complete_without_execution();
             return Some(old_memo);
