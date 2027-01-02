@@ -6,7 +6,7 @@ use std::hash::BuildHasher;
 
 use crate::key::DatabaseKeyIndex;
 use crate::plumbing::ZalsaLocal;
-use crate::runtime::{BlockResult, Running, WaitResult};
+use crate::runtime::{BlockResult, InterruptResult, Running, WaitResult};
 use crate::sync::{Mutex, current_thread_id, max_parallelism, thread};
 use crate::tracing;
 use crate::zalsa::{Zalsa, Zalsas};
@@ -136,7 +136,9 @@ impl SyncTable {
                     BlockResult::Cycle if reentrant.can_claim_transferred(state.owner) => true,
                     BlockResult::Cycle => {
                         #[cfg(feature = "detailed-trace")]
-                        if let SyncOwner::Thread(other_id) = state.owner
+                        if let SyncOwner::Thread(Claimant {
+                            thread: other_id, ..
+                        }) = state.owner
                             && other_id != current_thread_id()
                         {
                             tracing::debug!(
@@ -153,7 +155,7 @@ impl SyncTable {
 
         entry.insert(SyncState {
             key: key_index,
-            owner: SyncOwner::Thread(current_thread_id()),
+            owner: SyncOwner::Thread(Claimant::current(zalsas.local())),
             needs_release: claimed_while_transferred,
         });
         ClaimResult::Claimed(ClaimGuard {
@@ -195,6 +197,46 @@ impl SyncTable {
         )
     }
 
+    /// Call this if [`Self::try_claim`] returned [`ClaimResult::Cycle`]. Returns `false` if the cycle
+    /// is real: all queries in it are executing and call each other.
+    ///
+    /// Otherwise, it includes a query that is only called because a converged cycle is verified.
+    /// Suppose `Outer` executes and calls `A`, which was in a cycle that depended on `D`. Verifying
+    /// that cycle executes `D`, which now calls `Outer`. That doesn't mean that `A` still calls `D`,
+    /// which is only known once `A` executes again. So the verification ends, and the cycle that is
+    /// verified counts as changed. That unwinds if this thread verifies it. If another thread does,
+    /// this returns `true` and the caller can try to claim the query again.
+    #[cold]
+    pub(crate) fn interrupt_verification(
+        &self,
+        zalsas: Zalsas<'_>,
+        key_index: Id,
+        can_recover: bool,
+    ) -> bool {
+        let hash = FxBuildHasher.hash_one(key_index);
+        let shard = self.shard_for(hash);
+        let (zalsa, local) = zalsas.into_tuple();
+        // The threads of the cycle wait for each other, so nothing has changed since `try_claim`.
+        let owner = shard
+            .syncs
+            .lock()
+            .find(hash, |state| state.key == key_index)
+            .map(|state| state.owner);
+        let Some(owner) = owner else {
+            return true;
+        };
+        let query = DatabaseKeyIndex::new(shard.ingredient, key_index);
+        let me = Claimant::current(local);
+        match zalsa
+            .runtime()
+            .interrupt_verification(query, owner, me, can_recover)
+        {
+            InterruptResult::RealCycle => false,
+            InterruptResult::OtherThread => true,
+            InterruptResult::ThisThread => local.unwind_verification(),
+        }
+    }
+
     /// Marks `key_index` as a transfer target.
     ///
     /// Returns the current `SyncOwner`. The target must be on this thread or
@@ -213,10 +255,30 @@ impl SyncTable {
     }
 }
 
+/// A thread, and where on its stack it claimed a query or waits for one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Claimant {
+    pub(crate) thread: thread::ThreadId,
+    /// How many cycles the thread was verifying at that point. If it verifies more of them by now,
+    /// the query that it claimed doesn't call what the thread executes or waits for. That is only a
+    /// dependency of a cycle that it verifies. See [`SyncTable::interrupt_verification`].
+    pub(crate) verifications: u32,
+}
+
+impl Claimant {
+    #[inline]
+    pub(crate) fn current(local: &ZalsaLocal) -> Self {
+        Self {
+            thread: current_thread_id(),
+            verifications: local.verifications(),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub enum SyncOwner {
     /// This thread holds the claim on the query.
-    Thread(thread::ThreadId),
+    Thread(Claimant),
 
     /// The query transferred its lock to another query.
     ///
@@ -276,7 +338,7 @@ impl<'me> ClaimGuard<'me> {
     /// End the claim after `fetch_cold` verified the existing memo.
     ///
     /// If we claimed `A` while `B` owned `A`'s lock, restore `Transferred`.
-    pub(super) fn complete_without_execution(self) {
+    pub(crate) fn complete_without_execution(self) {
         if !self.claimed_while_transferred {
             self.release_completed();
             return;
@@ -303,7 +365,7 @@ impl<'me> ClaimGuard<'me> {
         if self.claimed_while_transferred {
             self.zalsa()
                 .runtime()
-                .detach_for_execution(self.database_key_index());
+                .detach_for_execution(self.database_key_index(), self.zalsa_local());
         }
     }
 
@@ -318,14 +380,17 @@ impl<'me> ClaimGuard<'me> {
             return false;
         };
 
+        let zalsa_local = self.zalsa_local();
         let result = self.transfer(new_owner);
         // The lock has been transferred. Disarm this guard before propagating
         // a panic so unwinding cannot release the claim again.
         std::mem::forget(self);
-        if matches!(result, Some(WaitResult::Panicked)) {
-            crate::Cancelled::PropagatedPanic.throw();
+        match result {
+            Some(WaitResult::Panicked) => crate::Cancelled::PropagatedPanic.throw(),
+            Some(WaitResult::Interrupted) => zalsa_local.unwind_verification(),
+            Some(WaitResult::Completed | WaitResult::Cancelled) => true,
+            None => false,
         }
-        result.is_some()
     }
 
     #[inline]
@@ -400,11 +465,13 @@ impl<'me> ClaimGuard<'me> {
     #[cold]
     #[inline(never)]
     fn panic_result(&self) -> WaitResult {
-        let result = if self.zalsa_local().should_trigger_local_cancellation() {
-            WaitResult::Cancelled
-        } else {
-            WaitResult::Panicked
-        };
+        let local = self.zalsa_local();
+        let result =
+            if local.should_trigger_local_cancellation() || local.is_verification_interrupted() {
+                WaitResult::Cancelled
+            } else {
+                WaitResult::Panicked
+            };
         tracing::debug!(
             "Release claim on {:?} due to {:?}",
             self.database_key_index(),

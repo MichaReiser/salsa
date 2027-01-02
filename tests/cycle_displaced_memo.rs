@@ -16,10 +16,7 @@ struct Value<'db> {
     value: u32,
 }
 
-// TODO: Fix validation of displaced memos and replace these expected panics with
-// correctness assertions.
 #[test]
-#[should_panic(expected = "was not interned in the latest revision for its durability")]
 fn displaced_memo_cannot_expose_unvalidated_interned_data() {
     let (db, input) = displaced_memo();
     let value = consumer(&db, input).unwrap();
@@ -27,7 +24,6 @@ fn displaced_memo_cannot_expose_unvalidated_interned_data() {
 }
 
 #[test]
-#[should_panic(expected = "was not interned in the latest revision for its durability")]
 fn displaced_memo_cannot_expose_unvalidated_interned_memos() {
     let (db, input) = displaced_memo();
     let value = consumer(&db, input).unwrap();

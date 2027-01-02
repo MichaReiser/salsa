@@ -2,10 +2,9 @@ use crossbeam_utils::CachePadded;
 
 use self::dependency_graph::DependencyGraph;
 use crate::durability::Durability;
-use crate::function::{SyncGuard, SyncOwner};
+use crate::function::{Claimant, SyncGuard, SyncOwner};
 use crate::key::DatabaseKeyIndex;
-use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use crate::sync::thread::ThreadId;
+use crate::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use crate::sync::{Mutex, current_thread_id};
 use crate::table::Table;
 use crate::zalsa::Zalsas;
@@ -22,10 +21,10 @@ pub struct Runtime {
     #[cfg_attr(feature = "persistence", serde(skip))]
     revision_cancelled: AtomicBool,
 
-    /// Distinguishes provisional cycle results created before and after cancelling other handles
-    /// within the same revision. Reset when the revision advances.
+    /// How often a panic or cancellation interrupted iterating a cycle in this revision, see
+    /// [`IterationStamp`](crate::cycle::IterationStamp).
     #[cfg_attr(feature = "persistence", serde(skip))]
-    cancellation_count: AtomicU8,
+    interruption_count: AtomicU16,
 
     /// Stores the "last change" revision for values of each duration.
     /// This vector is always of length at least 1 (for Durability 0)
@@ -56,6 +55,17 @@ pub(super) enum WaitResult {
     Completed,
     Panicked,
     Cancelled,
+    /// The thread has to stop verifying a cycle, see [`InterruptResult`].
+    Interrupted,
+}
+
+/// See [`SyncTable::interrupt_verification`](crate::function::SyncTable::interrupt_verification).
+pub(crate) enum InterruptResult {
+    RealCycle,
+    /// This thread has to stop its innermost verification.
+    ThisThread,
+    /// Another thread stops its innermost verification and doesn't wait for this thread anymore.
+    OtherThread,
 }
 
 /// Whether a thread can wait for an occupied sync table entry.
@@ -76,9 +86,7 @@ pub(crate) struct WaitFor<'me> {
     dg: crate::sync::MutexGuard<'me, DependencyGraph>,
     /// The thread holding the claim. If no thread holds the claim,
     /// this is the thread that owns the transferred lock.
-    other_id: ThreadId,
-    /// The thread trying to claim the query.
-    thread_id: ThreadId,
+    owner: Claimant,
 }
 
 /// Holds both locks from the cycle check until we register the wait.
@@ -97,11 +105,17 @@ impl Running<'_> {
     ///
     /// Propagates a panic reported by the thread releasing the lock.
     pub(crate) fn block_on(self, zalsas: Zalsas<'_>, database_key: DatabaseKeyIndex) {
-        let WaitFor {
-            dg,
-            other_id,
-            thread_id,
-        } = self.wait;
+        if !self.try_block_on(zalsas, database_key) {
+            zalsas.local().unwind_verification();
+        }
+    }
+
+    /// Like [`Self::block_on`], but returns `false` instead of unwinding if this thread has to stop
+    /// its innermost verification.
+    pub(crate) fn try_block_on(self, zalsas: Zalsas<'_>, database_key: DatabaseKeyIndex) -> bool {
+        let me = Claimant::current(zalsas.local());
+        let WaitFor { dg, owner } = self.wait;
+        let (thread_id, other_id) = (me.thread, owner.thread);
 
         zalsas.zalsa().event(&|| {
             Event::new(EventKind::WillBlockOn {
@@ -116,9 +130,9 @@ impl Running<'_> {
 
         let result = DependencyGraph::block_on(
             dg,
-            thread_id,
+            me,
             database_key,
-            other_id,
+            owner,
             self.query_mutex_guard,
             zalsas.local(),
         );
@@ -130,7 +144,8 @@ impl Running<'_> {
                 // by the other thread and responded to appropriately.
                 Cancelled::PropagatedPanic.throw()
             }
-            WaitResult::Cancelled | WaitResult::Completed => {}
+            WaitResult::Interrupted => false,
+            WaitResult::Cancelled | WaitResult::Completed => true,
         }
     }
 }
@@ -153,7 +168,7 @@ impl Default for Runtime {
         Runtime {
             revisions: [Revision::start(); Durability::LEN],
             revision_cancelled: Default::default(),
-            cancellation_count: Default::default(),
+            interruption_count: Default::default(),
             dependency_graph: Default::default(),
             table: Default::default(),
         }
@@ -213,8 +228,16 @@ impl Runtime {
         self.revision_cancelled.load(Ordering::Acquire)
     }
 
-    pub(crate) fn cancellation_count(&self) -> u8 {
-        self.cancellation_count.load(Ordering::Acquire)
+    pub(crate) fn interruption_count(&self) -> u16 {
+        self.interruption_count.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_interruption(&self) {
+        // Once the count stops, a cycle can start with provisional results of an interrupted one. It
+        // still only converges if the last iteration computed the values that it used.
+        if self.interruption_count() < u16::MAX / 2 {
+            self.interruption_count.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub(crate) fn set_cancellation_flag(&self) {
@@ -224,15 +247,6 @@ impl Runtime {
 
     pub(crate) fn reset_cancellation_flag(&self) {
         self.revision_cancelled.store(false, Ordering::Release);
-    }
-
-    pub(crate) fn bump_cancellation_count(&mut self) -> bool {
-        let count = self.cancellation_count.get_mut();
-        let Some(next) = count.checked_add(1) else {
-            return true;
-        };
-        *count = next;
-        false
     }
 
     /// Returns the [`Table`] used to store the value of salsa structs
@@ -253,7 +267,7 @@ impl Runtime {
         let r_old = self.current_revision();
         let r_new = r_old.next();
         self.revisions[0] = r_new;
-        *self.cancellation_count.get_mut() = 0;
+        *self.interruption_count.get_mut() = 0;
         crate::tracing::info!("new_revision: {r_old:?} -> {r_new:?}");
         r_new
     }
@@ -267,29 +281,44 @@ impl Runtime {
         owner: SyncOwner,
     ) -> BlockResult<'_> {
         let thread_id = current_thread_id();
-        if matches!(owner, SyncOwner::Thread(id) if id == thread_id) {
+        if matches!(owner, SyncOwner::Thread(owner) if owner.thread == thread_id) {
             return BlockResult::Cycle;
         }
 
         let dg = self.dependency_graph.lock();
-        let other_id = match owner {
-            SyncOwner::Thread(id) => id,
+        let owner = match owner {
+            SyncOwner::Thread(owner) => owner,
             SyncOwner::Transferred => {
-                let Some(id) = dg.owner_thread(query) else {
+                let Some(owner) = dg.owner(query) else {
                     return BlockResult::Released;
                 };
-                id
+                owner
             }
         };
-        if dg.depends_on(other_id, thread_id) {
+        if dg.depends_on(owner.thread, thread_id) {
             return BlockResult::Cycle;
         }
 
-        BlockResult::Wait(WaitFor {
-            dg,
-            other_id,
-            thread_id,
-        })
+        BlockResult::Wait(WaitFor { dg, owner })
+    }
+
+    #[cold]
+    pub(crate) fn interrupt_verification(
+        &self,
+        query: DatabaseKeyIndex,
+        owner: SyncOwner,
+        me: Claimant,
+        can_recover: bool,
+    ) -> InterruptResult {
+        let mut dg = self.dependency_graph.lock();
+        let owner = match owner {
+            SyncOwner::Thread(owner) => owner,
+            SyncOwner::Transferred => match dg.owner(query) {
+                Some(owner) => owner,
+                None => return InterruptResult::OtherThread,
+            },
+        };
+        dg.interrupt_verification(owner, me, can_recover)
     }
 
     /// Release a query and its transferred locks in one graph critical section.
@@ -299,10 +328,10 @@ impl Runtime {
     }
 
     #[cold]
-    pub(super) fn detach_for_execution(&self, query: DatabaseKeyIndex) {
+    pub(super) fn detach_for_execution(&self, query: DatabaseKeyIndex, local: &ZalsaLocal) {
         self.dependency_graph
             .lock()
-            .detach_for_execution(query, current_thread_id());
+            .detach_for_execution(query, Claimant::current(local));
     }
 
     /// Transfers ownership of the lock for `query` to `new_owner_key`.
@@ -326,7 +355,7 @@ impl Runtime {
         DependencyGraph::transfer_lock(
             dg,
             query,
-            current_thread_id(),
+            Claimant::current(local),
             new_owner_key,
             new_owner_id,
             guard,
@@ -345,25 +374,4 @@ impl Runtime {
 #[inline(never)]
 fn never_changed_revision() -> Revision {
     Revision::start()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Runtime;
-    use crate::Revision;
-
-    #[test]
-    fn cancellation_count_overflow_requires_revision_bump() {
-        let mut runtime = Runtime::default();
-
-        for _ in 0..u8::MAX {
-            assert!(!runtime.bump_cancellation_count());
-        }
-
-        assert!(runtime.bump_cancellation_count());
-        runtime.new_revision();
-
-        assert_eq!(runtime.current_revision(), Revision::start().next());
-        assert_eq!(runtime.cancellation_count(), 0);
-    }
 }

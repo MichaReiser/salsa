@@ -202,6 +202,28 @@ macro_rules! setup_tracked_struct {
                     )* false
                 }
 
+                fn fields_equal<$db_lt>(
+                    old_fields: &Self::Fields<$db_lt>,
+                    new_fields: &Self::Fields<$db_lt>,
+                ) -> bool {
+                    $(
+                        $zalsa::field_equal(
+                            &old_fields.$absolute_tracked_index,
+                            &new_fields.$absolute_tracked_index,
+                            $tracked_field_equality,
+                        )
+                        &&
+                    )*
+                    $(
+                        $zalsa::field_equal(
+                            &old_fields.$absolute_untracked_index,
+                            &new_fields.$absolute_untracked_index,
+                            $untracked_field_equality,
+                        )
+                        &&
+                    )* true
+                }
+
                 $(
                     fn heap_size(value: &Self::Fields<'_>) -> Option<usize> {
                         Some($heap_size_fn(value))

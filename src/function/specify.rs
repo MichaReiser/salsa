@@ -37,7 +37,9 @@ where
         //
         // Now, if We invoke Q3 first, We get one result for Q2, but if We invoke Q4 first, We get a different value. That's no good.
         let input_key = <C::Input<'db>>::database_key_index(zalsa, key);
-        let (active_query_key, current_deps, cycle_heads) = zalsa_local.specify_context(input_key);
+        let revision = zalsa.current_revision();
+        let (active_query_key, current_deps, cycle_heads) =
+            zalsa_local.specify_context(input_key, revision);
 
         // Subtle: we treat the "input" to a set query as if it were
         // volatile.
@@ -58,7 +60,6 @@ where
         // - a result that is verified in the current revision, because it was set, which will use the set value
         // - a result that is NOT verified and has untracked inputs, which will re-execute (and likely panic)
 
-        let revision = zalsa.current_revision();
         let database_key_index = ingredient.database_key_index(key);
 
         zalsas.unwind_if_revision_cancelled();
@@ -98,6 +99,12 @@ where
             }
         }
 
+        if current_deps.is_provisional {
+            zalsa
+                .lookup_ingredient(input_key.ingredient_index())
+                .mark_as_provisional(zalsa, key);
+        }
+
         let is_provisional = !cycle_heads.is_empty();
         let mut revisions = QueryRevisions {
             changed_at: current_deps.changed_at,
@@ -113,6 +120,11 @@ where
         }
 
         if let Some(old_memo) = old_memo {
+            // After the assigning query left a cycle, the old `changed_at` can be newer than all
+            // dependencies that it has read so far. It must not go back.
+            revisions.changed_at = current_deps
+                .changed_at
+                .max(old_memo.header.revisions.changed_at);
             ingredient.backdate_if_appropriate(
                 old_memo,
                 database_key_index,

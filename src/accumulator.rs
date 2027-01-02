@@ -14,7 +14,7 @@ use crate::plumbing::IngredientCache;
 use crate::table::memo::MemoTableTypes;
 use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
-use crate::{Database, DatabaseKeyIndex, Id, Revision};
+use crate::{Database, Id, Revision};
 
 mod accumulated;
 pub(crate) mod accumulated_map;
@@ -101,16 +101,6 @@ impl<A: Accumulator> Ingredient for IngredientImpl<A> {
 
     fn memo_table_types(&self) -> &MemoTableTypes {
         unreachable!("accumulator does not allocate pages")
-    }
-
-    fn flatten_cycle_head_dependencies(
-        &self,
-        _zalsa: &Zalsa,
-        _id: Id,
-        _flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        _seen: &mut FxHashSet<DatabaseKeyIndex>,
-    ) {
-        panic!("nothing should ever depend on an accumulator directly")
     }
 }
 

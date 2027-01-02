@@ -8,15 +8,19 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
-use crate::hash::{FxIndexSet, hash};
+use crate::hash::hash;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
 use crate::tracked_struct::IdentityMap;
-use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra};
+use crate::zalsa_local::{
+    OriginAndExtra, QueryEdge, QueryEdgeKind, QueryRevisions, QueryRevisionsExtra,
+    QueryRevisionsExtraInner,
+};
 use crate::{
     Id,
-    cycle::{CycleHeads, IterationStamp},
+    cycle::revisions::{CycleRevisions, ProvisionalDependencies, ReadKind},
+    cycle::{CycleHeads, IterationStamp, empty_cycle_heads},
 };
 use crate::{durability::Durability, tracked_struct::Identity};
 
@@ -39,6 +43,9 @@ pub(crate) struct ActiveQuery {
     /// * accumulators pushed to
     input_outputs: QueryEdgeSet,
 
+    /// Only set if the query is in a cycle.
+    cycle: Option<Box<CycleFrame>>,
+
     /// True if there was an untracked read.
     untracked_read: bool,
 
@@ -60,7 +67,28 @@ pub(crate) struct ActiveQuery {
     cycle_heads: CycleHeads,
 }
 
+#[derive(Debug, Default)]
+struct CycleFrame {
+    provisional: ProvisionalDependencies,
+    /// Whether the execution started with the tracked struct IDs of earlier iterations. New structs get
+    /// later disambiguators.
+    has_reserved_ids: bool,
+}
+
+/// Describes the tracked structs and values that a query outputs at some point of its execution.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputStamp {
+    pub(crate) durability: Durability,
+    pub(crate) changed_at: Revision,
+    /// Whether the output can depend on a provisional result.
+    pub(crate) is_provisional: bool,
+}
+
 impl ActiveQuery {
+    pub(super) fn seed_tracked_struct_ids(&mut self, ids: &[(Identity, Id)]) {
+        self.tracked_struct_ids.seed(ids);
+    }
+
     pub(super) fn seed_iteration(
         &mut self,
         durability: Durability,
@@ -71,8 +99,8 @@ impl ActiveQuery {
     ) {
         assert!(self.input_outputs.is_empty());
 
-        // Copy over outputs for validation. Inputs are recorded when the previous
-        // result is read, either through dependency flattening or cycle recovery.
+        // Copy over outputs for `diff_outputs`. Inputs are recorded when the previous
+        // result is read, as a dependency on the execution that computed it.
         self.input_outputs.extend(edges.iter_outputs());
         self.durability = self.durability.min(durability);
         self.changed_at = self.changed_at.max(changed_at);
@@ -81,6 +109,34 @@ impl ActiveQuery {
         // Mark all tracked structs from the previous iteration as active and reserve
         // their identities so that newly created structs receive later disambiguators.
         self.tracked_struct_ids.mark_all_active(active_tracked_ids);
+        if !active_tracked_ids.is_empty() {
+            self.cycle_mut().has_reserved_ids = true;
+        }
+    }
+
+    #[cold]
+    fn cycle_mut(&mut self) -> &mut CycleFrame {
+        self.cycle.get_or_insert_default()
+    }
+
+    #[inline]
+    pub(crate) fn tracked_output_stamp(&self, now: Revision) -> OutputStamp {
+        // `cycle_fn` runs after the cycle heads were taken, but it gets provisional values.
+        if self.cycle.is_some() || !self.cycle_heads.is_empty() {
+            // The next iteration, or a later execution of the cycle, can read other provisional
+            // values. And with IDs of earlier iterations, the identity depends on the iteration.
+            return OutputStamp {
+                is_provisional: true,
+                // The initial value can have a higher durability than the values of later iterations.
+                durability: Durability::MIN,
+                changed_at: now,
+            };
+        }
+        OutputStamp {
+            durability: self.durability,
+            changed_at: self.changed_at,
+            is_provisional: false,
+        }
     }
 
     pub(super) fn take_cycle_heads(&mut self) -> CycleHeads {
@@ -91,21 +147,20 @@ impl ActiveQuery {
         &self.cycle_heads
     }
 
-    pub(crate) fn detach_input_outputs(&mut self) -> DetachedInputOutputs {
-        DetachedInputOutputs(std::mem::take(&mut self.input_outputs))
-    }
-
-    pub(crate) fn restore_input_outputs(&mut self, detached: DetachedInputOutputs) {
-        self.input_outputs = detached.0;
-    }
-
     #[cold]
-    pub(super) fn add_provisional_read(
+    pub(super) fn add_cycle_read(
         &mut self,
         input: DatabaseKeyIndex,
         revisions: &QueryRevisions,
+        kind: ReadKind,
     ) {
-        self.add_read(input, revisions, revisions.cycle_heads());
+        // Another thread can have finished the cycle in the meantime.
+        let cycle_heads = if revisions.may_be_provisional() {
+            revisions.cycle_heads()
+        } else {
+            empty_cycle_heads()
+        };
+        self.add_read(input, revisions, cycle_heads, kind);
     }
 
     pub(super) fn add_read(
@@ -113,8 +168,10 @@ impl ActiveQuery {
         input: DatabaseKeyIndex,
         revisions: &QueryRevisions,
         cycle_heads: &CycleHeads,
+        kind: ReadKind,
     ) {
-        self.durability = self.durability.min(revisions.durability);
+        let durability = revisions.durability;
+        self.durability = self.durability.min(durability);
         self.changed_at = self.changed_at.max(revisions.changed_at);
 
         #[cfg(feature = "accumulator")]
@@ -123,12 +180,13 @@ impl ActiveQuery {
         #[cfg(feature = "persistence")]
         let record_input = true;
         #[cfg(not(feature = "persistence"))]
-        let record_input =
-            revisions.durability != Durability::NEVER_CHANGE || !cycle_heads.is_empty();
+        let record_input = durability != Durability::NEVER_CHANGE;
         #[cfg(feature = "accumulator")]
         let record_input = record_input || accumulated_inputs.is_any();
 
-        if record_input {
+        if !cycle_heads.is_empty() {
+            self.add_provisional_dependency(revisions, kind);
+        } else if record_input {
             self.input_outputs.insert(QueryEdge::input(input));
         }
 
@@ -166,13 +224,23 @@ impl ActiveQuery {
     }
 
     pub(super) fn add_previous_result_read(&mut self, previous: &QueryRevisions) {
-        // The memo table still holds the previous result. Cycle completion flattens
-        // this self-dependency before the new memo replaces it.
-        self.input_outputs
-            .insert(QueryEdge::input(self.database_key_index));
+        self.add_provisional_dependency(previous, ReadKind::PreviousIteration);
         self.durability = self.durability.min(previous.durability);
         self.changed_at = self.changed_at.max(previous.changed_at);
-        self.untracked_read |= previous.is_derived_untracked();
+    }
+
+    fn add_provisional_dependency(&mut self, revisions: &QueryRevisions, kind: ReadKind) {
+        if let Some(cycle_revisions) = revisions.cycle() {
+            self.untracked_read |= cycle_revisions.is_derived_untracked();
+            let edge_count = self.input_outputs.len();
+            self.cycle_mut()
+                .provisional
+                .push(kind, edge_count, cycle_revisions.to_arc());
+        } else {
+            // A value that a query in the cycle assigned with `specify`. That query is still
+            // executing, so its dependencies aren't known yet.
+            self.untracked_read = true;
+        }
     }
 
     #[cfg(feature = "accumulator")]
@@ -208,6 +276,7 @@ impl ActiveQuery {
             durability: Durability::MAX,
             changed_at: Revision::start(),
             input_outputs: QueryEdgeSet::default(),
+            cycle: None,
             untracked_read: false,
             tracked_struct_ids: Default::default(),
             cycle_heads: Default::default(),
@@ -223,13 +292,14 @@ impl ActiveQuery {
     pub(super) fn complete(
         &mut self,
         iteration: IterationStamp,
-        flattened: Option<&FxIndexSet<QueryEdge>>,
+        cycle_query: bool,
     ) -> CompletedQuery {
         let &mut Self {
             database_key_index: _,
-            durability,
+            mut durability,
             changed_at,
             ref mut input_outputs,
+            ref mut cycle,
             untracked_read,
             ref mut tracked_struct_ids,
             ref mut cycle_heads,
@@ -244,37 +314,36 @@ impl ActiveQuery {
         let verified_final = cycle_heads.is_empty();
         let (active_tracked_structs, stale_tracked_structs) = tracked_struct_ids.drain();
 
-        let cycle_query = flattened.is_some();
+        let cycle = cycle.take();
+
         let extra = QueryRevisionsExtra::new(
             #[cfg(feature = "accumulator")]
             accumulated,
             active_tracked_structs,
             cycle_heads,
             iteration,
-            cycle_query,
         );
-        let origin_and_extra = match flattened {
-            Some(edges) => {
-                input_outputs.clear();
-                OriginAndExtra::new(edges.iter().copied(), untracked_read, extra)
-            }
-            None => {
-                let edges = input_outputs.drain();
-                let edges = edges.as_slice();
-                // Ordinary immutable assignments can verify themselves by durability. Cycle heads need
-                // their output edges to advance the revision of assignments that may still be
-                // provisional.
-                #[cfg(not(feature = "persistence"))]
-                let edges = {
-                    let discard = durability == Durability::NEVER_CHANGE
-                        && verified_final
-                        && iteration.is_default();
-                    #[cfg(feature = "accumulator")]
-                    let discard = discard && !accumulated_inputs.load().is_any();
-                    if discard { &[][..] } else { edges }
-                };
-                OriginAndExtra::new(edges.iter().copied(), untracked_read, extra)
-            }
+        let origin_and_extra = if cycle_query || !verified_final || cycle.is_some() {
+            complete_in_cycle(
+                self.database_key_index,
+                cycle,
+                input_outputs,
+                untracked_read,
+                &mut durability,
+                extra,
+            )
+        } else {
+            let edges = input_outputs.drain();
+            let edges = edges.as_slice();
+            // Ordinary immutable assignments can verify themselves by durability.
+            #[cfg(not(feature = "persistence"))]
+            let edges = {
+                let discard = durability == Durability::NEVER_CHANGE && iteration.is_default();
+                #[cfg(feature = "accumulator")]
+                let discard = discard && !accumulated_inputs.load().is_any();
+                if discard { &[][..] } else { edges }
+            };
+            OriginAndExtra::new(edges.iter().copied(), untracked_read, extra)
         };
         CompletedQuery {
             revisions: QueryRevisions {
@@ -295,6 +364,7 @@ impl ActiveQuery {
             durability: _,
             changed_at: _,
             input_outputs,
+            cycle,
             untracked_read: _,
             tracked_struct_ids,
             cycle_heads,
@@ -304,6 +374,7 @@ impl ActiveQuery {
                 accumulated_inputs: _,
         } = self;
         input_outputs.clear();
+        *cycle = None;
         tracked_struct_ids.clear();
         *cycle_heads = Default::default();
         #[cfg(feature = "accumulator")]
@@ -316,6 +387,7 @@ impl ActiveQuery {
             durability,
             changed_at,
             input_outputs,
+            cycle,
             untracked_read,
             tracked_struct_ids,
             cycle_heads,
@@ -328,6 +400,7 @@ impl ActiveQuery {
         *durability = Durability::MAX;
         *changed_at = Revision::start();
         *untracked_read = false;
+        *cycle = None;
         debug_assert!(
             input_outputs.is_empty(),
             "`ActiveQuery::clear` or `ActiveQuery::into_revisions` should've been called"
@@ -366,6 +439,10 @@ struct QueryEdgeSet {
 
 impl QueryEdgeSet {
     const LINEAR_LIMIT: usize = 8;
+
+    fn len(&self) -> usize {
+        self.edges.len()
+    }
 
     fn is_empty(&self) -> bool {
         self.edges.is_empty()
@@ -440,14 +517,6 @@ impl Extend<QueryEdge> for QueryEdgeSet {
         for edge in edges {
             self.insert(edge);
         }
-    }
-}
-
-pub(crate) struct DetachedInputOutputs(QueryEdgeSet);
-
-impl DetachedInputOutputs {
-    pub(crate) fn input_outputs(&self) -> &[QueryEdge] {
-        &self.0.edges
     }
 }
 
@@ -537,6 +606,31 @@ impl QueryStack {
     }
 }
 
+#[cold]
+fn complete_in_cycle(
+    key: DatabaseKeyIndex,
+    cycle: Option<Box<CycleFrame>>,
+    input_outputs: &mut QueryEdgeSet,
+    mut untracked_read: bool,
+    durability: &mut Durability,
+    extra: QueryRevisionsExtra,
+) -> OriginAndExtra {
+    // Verifying the dependencies of a cycle doesn't verify the values that its queries assigned with
+    // `specify`, so the cycle always has to be executed again in the next revision.
+    if input_outputs
+        .edges
+        .iter()
+        .any(|edge| edge.kind() == QueryEdgeKind::Output)
+    {
+        untracked_read = true;
+        *durability = Durability::MIN;
+    }
+    let origin = OriginAndExtra::new(input_outputs.drain(), untracked_read, Default::default());
+    let extra = extra.0.unwrap_or_else(QueryRevisionsExtraInner::empty);
+    let provisional = cycle.map(|cycle| cycle.provisional).unwrap_or_default();
+    OriginAndExtra::cyclic(CycleRevisions::new(key, origin, provisional, extra))
+}
+
 fn should_discard_table(len: usize, capacity: usize) -> bool {
     // Clearing a nonempty hash table resets its control bytes in O(capacity). One large
     // query can leave thousands of small queries paying for the same oversized table.
@@ -547,15 +641,6 @@ fn should_discard_table(len: usize, capacity: usize) -> bool {
     // Keep the allocation until a query uses less than half of it, allowing for
     // the spare capacity left when the table doubles in size.
     capacity >= MIN_DISCARD_CAPACITY && len < capacity.div_ceil(2)
-}
-
-/// Clears the thread-local set of flattened cycle dependencies.
-pub(crate) fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
-    if should_discard_table(edges.len(), edges.capacity()) {
-        *edges = FxIndexSet::default();
-    } else {
-        edges.clear();
-    }
 }
 
 /// The state of a completed query.
