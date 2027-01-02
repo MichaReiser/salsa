@@ -66,6 +66,19 @@ pub(crate) struct SyncState {
     /// This can stay true after the last child detaches. Only a false value
     /// guarantees we can skip the graph when releasing the claim.
     needs_release: bool,
+
+    /// Set if the query is only claimed because its run is part of a cycle that is being verified.
+    verifying: Option<ProvidedValue>,
+}
+
+/// The value that a query provides to a dependency that it's being verified for. In a new solve, the
+/// dependency would read the result of the query's previous round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProvidedValue {
+    /// There is no previous round, or its value wasn't kept.
+    Initial,
+    /// The previous round already returned the final value.
+    Last,
 }
 
 impl SyncTable {
@@ -157,6 +170,7 @@ impl SyncTable {
             key: key_index,
             owner: SyncOwner::Thread(current_thread_id()),
             needs_release: claimed_while_transferred,
+            verifying: None,
         });
         ClaimResult::Claimed(ClaimGuard {
             key_index,
@@ -194,6 +208,25 @@ impl SyncTable {
             zalsa.runtime().prepare_to_block(query, state.owner),
             BlockResult::Cycle
         )
+    }
+
+    /// The value that `key_index` provides if it's claimed for [`ClaimGuard::mark_as_verifying`].
+    #[cold]
+    pub(crate) fn verifying(&self, key_index: Id) -> Option<ProvidedValue> {
+        let hash = FxBuildHasher.hash_one(key_index);
+        let syncs = self.shard_for(hash).syncs.lock();
+        syncs.find(hash, |state| state.key == key_index)?.verifying
+    }
+
+    /// Changes the value that `key_index` provides, if it's claimed to verify it.
+    pub(crate) fn set_provided_value(&self, key_index: Id, value: ProvidedValue) {
+        let hash = FxBuildHasher.hash_one(key_index);
+        let mut syncs = self.shard_for(hash).syncs.lock();
+        if let Some(state) = syncs.find_mut(hash, |state| state.key == key_index)
+            && state.verifying.is_some()
+        {
+            state.verifying = Some(value);
+        }
     }
 
     /// Marks `key_index` as a transfer target.
@@ -274,10 +307,20 @@ impl<'me> ClaimGuard<'me> {
         DatabaseKeyIndex::new(self.shard.ingredient, self.key_index)
     }
 
+    /// The query isn't running, but its run in a cycle is being verified: what it read is checked as
+    /// if it was running. If such a dependency now calls the query, that is a cycle.
+    pub(crate) fn mark_as_verifying(&self) {
+        let mut syncs = self.shard.syncs.lock();
+        syncs
+            .find_mut(self.hash(), |state| state.key == self.key_index)
+            .expect("the query is claimed")
+            .verifying = Some(ProvidedValue::Initial);
+    }
+
     /// End the claim after `fetch_cold` verified the existing memo.
     ///
     /// If we claimed `A` while `B` owned `A`'s lock, restore `Transferred`.
-    pub(super) fn complete_without_execution(self) {
+    pub(crate) fn complete_without_execution(self) {
         if !self.claimed_while_transferred {
             self.release_completed();
             return;

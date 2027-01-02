@@ -357,16 +357,25 @@ struct TrackedStructEntry {
 impl TrackedStructEntry {
     #[inline]
     #[track_caller]
-    fn reserve(zalsa_local: &ZalsaLocal, key: IdentityHash) -> (Stamp, Self) {
+    fn reserve(
+        zalsa_local: &ZalsaLocal,
+        key: IdentityHash,
+        current_revision: Revision,
+    ) -> (Stamp, Self) {
         zalsa_local
-            .with_tracked_struct_ids(|ids, _query_key| {
-                let (identity, existing_id) = ids.identify(key);
-                Self {
+            .with_active_query_mut(|query| {
+                // Identity fields can also come from a provisional read. Looking
+                // up a memo keyed by this ID would lock it before its creator
+                // can replace it with the ID for the final identity.
+                let stamp = query.tracked_output_stamp(current_revision);
+                let (identity, existing_id) = query.tracked_struct_ids_mut().identify(key);
+                let entry = Self {
                     identity,
                     existing_id,
                     #[cfg(debug_assertions)]
-                    query_key: _query_key,
-                }
+                    query_key: query.database_key_index,
+                };
+                (stamp, entry)
             })
             .expect("cannot create a tracked struct disambiguator outside of a tracked function")
     }
@@ -376,11 +385,13 @@ impl TrackedStructEntry {
     #[track_caller]
     fn insert(self, zalsa_local: &ZalsaLocal, id: Id) {
         zalsa_local
-            .with_tracked_struct_ids(|ids, _query_key| {
+            .with_active_query_mut(|query| {
                 #[cfg(debug_assertions)]
-                debug_assert_eq!(_query_key, self.query_key);
+                debug_assert_eq!(query.database_key_index, self.query_key);
                 // Nested creations may have grown the table since reservation.
-                ids.table
+                query
+                    .tracked_struct_ids_mut()
+                    .table
                     .get_mut(&self.identity)
                     .expect("identity was reserved when creating this tracked struct")
                     .id = Some(id);
@@ -497,7 +508,8 @@ where
             hash: crate::hash::hash(&C::untracked_fields(&fields)),
         };
 
-        let (current_deps, entry) = TrackedStructEntry::reserve(zalsa_local, identity_hash);
+        let (current_deps, entry) =
+            TrackedStructEntry::reserve(zalsa_local, identity_hash, zalsa.current_revision());
 
         if let Some(id) = entry.existing_id {
             crate::tracing::trace!(
@@ -976,16 +988,6 @@ where
         panic!("nothing should ever depend on a tracked struct directly")
     }
 
-    fn flatten_cycle_head_dependencies(
-        &self,
-        _zalsa: &Zalsa,
-        _id: Id,
-        _flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        _seen: &mut FxHashSet<DatabaseKeyIndex>,
-    ) {
-        panic!("nothing should ever depend on a tracked struct directly")
-    }
-
     unsafe fn remove_stale_output(
         &self,
         zalsa: &Zalsa,
@@ -1257,20 +1259,20 @@ mod tests {
             Id::from_bits(1),
         ));
         let old = Id::from_bits(1);
-        frame.seed_tracked_struct_ids(&[(Identity::new(hash, Disambiguator(0)), old)]);
-        let (_, first) = TrackedStructEntry::reserve(&zalsa_local, hash);
+        frame.seed_tracked_struct_ids(&[(Identity::new(hash, Disambiguator(0)), old)], false);
+        let (_, first) = TrackedStructEntry::reserve(&zalsa_local, hash, Revision::start());
         assert_eq!(first.existing_id, Some(old));
         let replacement = old.next_generation().unwrap();
         first.insert(&zalsa_local, replacement);
 
         // Replacing ID zero must preserve the counter. Abandon reservation one.
-        let _ = TrackedStructEntry::reserve(&zalsa_local, hash);
+        let _ = TrackedStructEntry::reserve(&zalsa_local, hash, Revision::start());
 
         // Nested creations can grow the table before an outer one finishes.
         let entries: Vec<_> = (2..32)
             .map(|i| {
                 (
-                    TrackedStructEntry::reserve(&zalsa_local, hash).1,
+                    TrackedStructEntry::reserve(&zalsa_local, hash, Revision::start()).1,
                     Id::from_bits(i),
                 )
             })

@@ -45,3 +45,42 @@ run `Q` again if needed. The claim itself leaves `Q`'s lock with `H`.
 If `T2` can reuse the result, it releases the claim. Otherwise it keeps
 the same claim and detaches `Q`'s lock from `H` before running `Q`.
 `H` keeps its own lock, but releasing it can no longer release `Q`.
+
+## When is a provisional result final?
+
+Each time a query in a cycle runs, Salsa records what that *run* read. If the
+query read a provisional result, the new run links to the run that produced it.
+A run has always completed before another run can read its result. This includes
+the initial value of a cycle head. So the runs form a graph without
+cycles, even though the queries form a cycle:
+
+```text
+H (initial) <-- Q (1st run) <-- H (1st run) <-- Q (2nd run) <-- H (2nd run)
+```
+
+Suppose the second run of `H` returns the same value as the first. The cycle has
+converged. Salsa follows the links from the last run of `H` and marks the runs
+of that iteration as final. It doesn't follow links to a value of a cycle head
+from an earlier iteration, like the one from the second run of `Q` to the first run of `H`.
+
+## Verifying a cycle in a new revision
+
+The queries of a converged cycle are valid together or not at all. To verify one
+of them, Salsa checks everything that the runs read from outside of the cycle, in the
+order in which they read it. This includes the runs of earlier iterations,
+because they led to the final values. If nothing changed, all results of the
+cycle are verified. Otherwise, the cycle is solved again.
+
+A query outside of the cycle can run again during this check. If it returns the
+same value as before, the results of the cycle are still valid.
+
+A query that used to be outside of the cycle can also call into the cycle now.
+In that case, the old results are no longer valid. Salsa lets that query
+finish with the last value of the cycle, discards its result, and solves the cycle again.
+
+## Panics and cancellation
+
+If a query in a cycle panics or is cancelled, its runs are marked as
+abandoned. Another thread may have read one of these results before. The links
+tell it that its own result depends on an abandoned run, so it discards that
+result and runs the query again.

@@ -3,6 +3,7 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+use crate::cycle::run::CycleRevisions;
 use crate::cycle::{CycleHeads, empty_cycle_heads};
 use crate::function::{Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
@@ -62,10 +63,14 @@ impl<C: Configuration> IngredientImpl<C> {
         memo_ingredient_index: MemoIngredientIndex,
     ) {
         let map = |memo: &mut Memo<C>| {
-            if memo.header.can_evict_value() {
-                // Set the memo value to `None`.
-                memo.value = None;
+            if !memo.header.can_evict_value() {
+                return;
             }
+            // The members of a cycle can only be computed together.
+            if memo.header.revisions.is_cyclic() {
+                return;
+            }
+            memo.value = None;
         };
 
         table.map_memo(memo_ingredient_index, map)
@@ -138,7 +143,7 @@ impl<'memo> ErasedMemo<'memo> {
 
     /// Returns the configuration-independent header without a table lookup.
     #[inline(always)]
-    pub(super) fn header(self) -> &'memo MemoHeader {
+    pub(crate) fn header(self) -> &'memo MemoHeader {
         // SAFETY: `data` points to the base address of a `Memo` allocation valid for `'memo`, with
         // spatial provenance covering the allocation, and `Memo::header` has offset zero.
         unsafe { self.data.cast::<MemoHeader>().as_ref() }
@@ -173,16 +178,57 @@ impl<'memo> ErasedMemo<'memo> {
 }
 
 #[derive(Debug)]
-pub(super) struct MemoHeader {
+pub(crate) struct MemoHeader {
     /// Last revision when this memo was verified; this begins
     /// as the current revision.
-    pub(super) verified_at: AtomicRevision,
+    pub(crate) verified_at: AtomicRevision,
 
     /// Revision information
     pub(super) revisions: QueryRevisions,
 }
 
 impl MemoHeader {
+    #[inline]
+    pub(crate) fn promote_if_published(&self) {
+        // Promotion requires an exact match with an execution in the
+        // converged round. A coincidentally matching iteration number is
+        // insufficient if an earlier memo was replaced during verification.
+        if self.may_be_provisional() && self.revisions.cycle().is_some_and(|run| run.is_published())
+        {
+            self.make_final();
+        }
+    }
+
+    /// Makes a value final that a run of the converged round assigned, see
+    /// [`RunRef::publish`](crate::cycle::run::RunRef::publish). The value can come from an earlier
+    /// round whose structs the last round kept.
+    pub(crate) fn finalize_assigned(&self, run: &CycleRevisions) {
+        if self.may_be_provisional()
+            && matches!(self.origin(), QueryOriginRef::Assigned(by) if run.is_run_of(by))
+        {
+            self.make_final();
+        }
+    }
+
+    fn make_final(&self) {
+        self.revisions.verified_final.store(true, Ordering::Release);
+    }
+
+    /// Makes a provisional value of this revision unusable, because its solve was interrupted. Nobody
+    /// mistakes results of that solve for results of the next one then.
+    pub(super) fn discard(&self) {
+        debug_assert!(self.may_be_provisional());
+        self.verified_at.store(Revision::max());
+    }
+
+    pub(super) fn is_discarded(&self) -> bool {
+        self.verified_at.load() == Revision::max()
+    }
+
+    pub(crate) fn revisions(&self) -> &QueryRevisions {
+        &self.revisions
+    }
+
     fn new(revision_now: Revision, revisions: QueryRevisions) -> Self {
         debug_assert!(
             !revisions.verified_final.load(Ordering::Relaxed) || revisions.cycle_heads().is_empty(),
@@ -209,7 +255,7 @@ impl MemoHeader {
 
     /// True if this may be a provisional cycle-iteration result.
     #[inline]
-    pub(super) fn may_be_provisional(&self) -> bool {
+    pub(crate) fn may_be_provisional(&self) -> bool {
         self.revisions.may_be_provisional()
     }
 
@@ -320,9 +366,13 @@ impl<C: Configuration> Memo<C> {
 
     /// Returns `true` if this memo should be serialized.
     pub(super) fn should_serialize(&self) -> bool {
-        // TODO: Serialization is a good opportunity to prune old query results based on
-        // the `verified_at` revision.
-        self.value.is_some() && !self.header.may_be_provisional()
+        if self.value.is_none() {
+            return false;
+        }
+        // The root may have completed while this member still has
+        // its provisional header.
+        self.header.promote_if_published();
+        !self.header.may_be_provisional()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {

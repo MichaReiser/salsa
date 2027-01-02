@@ -159,12 +159,30 @@ fn revalidate_no_changes() {
     db.assert_logs(expect![[r#"
         [
             "salsa_event(DidSetCancellationFlag)",
+            "salsa_event(WillExecute { database_key: query_b(Id(80)) })",
+            "salsa_event(WillExecute { database_key: query_a(Id(80)) })",
             "salsa_event(DidValidateMemoizedValue { database_key: read_value(Id(100)) })",
+            "salsa_event(DidValidateInternedValue { key: query_d::interned_arguments(Id(180)), revision: R2 })",
             "salsa_event(DidValidateMemoizedValue { database_key: query_d(Id(180)) })",
-            "salsa_event(DidValidateMemoizedValue { database_key: read_value(Id(101)) })",
-            "salsa_event(DidValidateMemoizedValue { database_key: read_value(Id(102)) })",
-            "salsa_event(DidValidateMemoizedValue { database_key: read_value(Id(103)) })",
-            "salsa_event(DidValidateMemoizedValue { database_key: query_b(Id(80)) })",
+            "salsa_event(WillDiscardStaleOutput { execute_key: query_a(Id(80)), output_key: Output(Id(101)) })",
+            "salsa_event(DidDiscard { key: Output(Id(101)) })",
+            "salsa_event(DidDiscard { key: read_value(Id(101)) })",
+            "salsa_event(WillDiscardStaleOutput { execute_key: query_a(Id(80)), output_key: Output(Id(102)) })",
+            "salsa_event(DidDiscard { key: Output(Id(102)) })",
+            "salsa_event(DidDiscard { key: read_value(Id(102)) })",
+            "salsa_event(WillDiscardStaleOutput { execute_key: query_a(Id(80)), output_key: Output(Id(103)) })",
+            "salsa_event(DidDiscard { key: Output(Id(103)) })",
+            "salsa_event(DidDiscard { key: read_value(Id(103)) })",
+            "salsa_event(WillIterateCycle { database_key: query_b(Id(80)), iteration: 1 })",
+            "salsa_event(WillExecute { database_key: query_a(Id(80)) })",
+            "salsa_event(WillExecute { database_key: read_value(Id(101g1)) })",
+            "salsa_event(WillIterateCycle { database_key: query_b(Id(80)), iteration: 2 })",
+            "salsa_event(WillExecute { database_key: query_a(Id(80)) })",
+            "salsa_event(WillExecute { database_key: read_value(Id(102g1)) })",
+            "salsa_event(WillIterateCycle { database_key: query_b(Id(80)), iteration: 3 })",
+            "salsa_event(WillExecute { database_key: query_a(Id(80)) })",
+            "salsa_event(WillExecute { database_key: read_value(Id(103g1)) })",
+            "salsa_event(DidFinalizeCycle { database_key: query_b(Id(80)), iteration: 3 })",
         ]"#]]);
 }
 
@@ -191,11 +209,11 @@ fn revalidate_with_change_after_output_read() {
     db.assert_logs(expect![[r#"
         [
             "salsa_event(DidSetCancellationFlag)",
-            "salsa_event(DidValidateMemoizedValue { database_key: read_value(Id(100)) })",
-            "salsa_event(WillExecute { database_key: query_d(Id(180)) })",
             "salsa_event(WillExecute { database_key: query_b(Id(80)) })",
             "salsa_event(WillExecute { database_key: query_a(Id(80)) })",
+            "salsa_event(DidValidateMemoizedValue { database_key: read_value(Id(100)) })",
             "salsa_event(DidValidateInternedValue { key: query_d::interned_arguments(Id(180)), revision: R2 })",
+            "salsa_event(WillExecute { database_key: query_d(Id(180)) })",
             "salsa_event(WillDiscardStaleOutput { execute_key: query_a(Id(80)), output_key: Output(Id(101)) })",
             "salsa_event(DidDiscard { key: Output(Id(101)) })",
             "salsa_event(DidDiscard { key: read_value(Id(101)) })",

@@ -11,22 +11,33 @@ mod claim_during_unwind;
 mod cycle_a_t1_b_t2;
 mod cycle_a_t1_b_t2_fallback;
 mod cycle_ab_peeping_c;
+mod cycle_fallback_partial_publication;
+mod cycle_handoff_fixpoint_head;
+mod cycle_head_finalized_while_used;
+mod cycle_interned_argument;
 mod cycle_iteration_mismatch;
+mod cycle_late_read;
 mod cycle_merge_after_panic;
 mod cycle_nested_deep;
 mod cycle_nested_deep_conditional;
 mod cycle_nested_deep_conditional_changed;
 mod cycle_nested_deep_panic;
+mod cycle_nested_head_still_running;
 mod cycle_nested_three_threads;
 mod cycle_nested_three_threads_changed;
 mod cycle_nested_transfer;
 mod cycle_panic;
 mod cycle_provisional_depending_on_itself;
+mod cycle_random;
+mod cycle_running_head_is_restamped;
 mod cycle_transfer;
 mod cycle_transfer_owner_panic;
+mod cycle_verification_during_unwind;
+mod cycle_verified_dependency_without_recovery;
 mod lru_eviction_cancels_cycle;
 mod memo_table_first_insert;
 mod memo_table_promotion;
+mod ordinary_entry_returns_provisional;
 
 #[cfg(not(feature = "shuttle"))]
 pub(crate) mod sync {
