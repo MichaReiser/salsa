@@ -139,6 +139,23 @@ impl AtomicRevision {
     pub fn store(&self, r: Revision) {
         self.data.store(r.as_usize(), Ordering::Release);
     }
+
+    /// Replaces `current` with `new`. Returns the actual revision if it isn't `current` anymore.
+    pub(crate) fn compare_exchange(
+        &self,
+        current: Revision,
+        new: Revision,
+    ) -> Result<(), Revision> {
+        self.data
+            .compare_exchange(
+                current.as_usize(),
+                new.as_usize(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(drop)
+            .map_err(Revision::from)
+    }
 }
 
 impl Clone for AtomicRevision {

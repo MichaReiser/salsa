@@ -367,7 +367,7 @@ pub mod plumbing {
     pub use crate::table::lookup::{
         IngredientIndices, MultiIngredientLookup, SingleIngredientLookup,
     };
-    pub use crate::tracked_struct::{TrackedStructInDb, update_field};
+    pub use crate::tracked_struct::{TrackedStructInDb, field_equal, update_field};
     pub use crate::zalsa::{
         HasJar, IngredientIndex, Jar, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, Zalsas, register_jar,
     };

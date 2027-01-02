@@ -45,3 +45,36 @@ run `Q` again if needed. The claim itself leaves `Q`'s lock with `H`.
 If `T2` can reuse the result, it releases the claim. Otherwise it keeps
 the same claim and detaches `Q`'s lock from `H` before running `Q`.
 `H` keeps its own lock, but releasing it can no longer release `Q`.
+
+## When is a provisional result final?
+
+Each execution of a query in a cycle records what it read. If it read a
+provisional value, it links to the execution that computed that value. An
+execution always completes before another one can read its value, and
+`cycle_initial` counts as an execution too. So the executions form a graph
+without cycles, even though the queries form one:
+
+```text
+H (initial) <-- Q (iteration 0) <-- H (iteration 0) <-- Q (iteration 1) <-- H (iteration 1)
+```
+
+Suppose `H` returns the same value in both iterations. The cycle has converged.
+Salsa follows the links from the last execution of `H` and finalizes the
+executions of the same iteration. It stops at values from the previous
+iteration, like the one that `Q` read in iteration 1. They stay provisional.
+
+## Verifying a cycle in a new revision
+
+The queries of a converged cycle are valid together or not at all. To verify
+one of them, Salsa claims the outermost cycle head and verifies everything that
+the linked executions read from outside of the cycle, in the same order. This
+includes earlier iterations, because they led to the final values. If nothing
+changed, all queries of the cycle are verified. Otherwise, the cycle is executed
+again.
+
+A query outside of the cycle can execute during the verification. If its value
+is equal to the old one, it is backdated, and the cycle is still valid.
+
+Such a query can also call back into the cycle, even if it didn't depend on it
+before. Then the old cycle no longer exists. Salsa unwinds to the verification,
+which ends, and executes the cycle again. Now the query is part of it.

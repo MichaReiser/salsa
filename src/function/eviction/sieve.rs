@@ -74,7 +74,7 @@
 //! is not resident, or is removed before the read can mark it, SIEVE takes
 //! the state mutex to add it to the queue.
 //!
-//! State pages must remain valid while other threads access them. Reads and
+//! State pages must remain valid while other threads access them. ProvisionalDependencies and
 //! eviction can update the same bits concurrently, so the bit updates must
 //! also be atomic.
 //!
@@ -113,7 +113,7 @@
 //! ## Synchronization
 //!
 //! SIEVE uses a mutex to protect the queue and select keys for eviction.
-//! Reads of resident keys do not take this mutex. Instead, they use atomic
+//! ProvisionalDependencies of resident keys do not take this mutex. Instead, they use atomic
 //! operations to set the visited bit. This allows reads and eviction to
 //! run concurrently.
 //!

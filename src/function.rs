@@ -1,11 +1,12 @@
 pub(crate) use maybe_changed_after::VerifyResult;
-pub(crate) use memo::ErasedMemo;
-pub(crate) use sync::{ClaimGuard, Reentrancy, SyncGuard, SyncOwner, SyncTable};
+pub(crate) use memo::{ErasedMemo, MemoHeader};
+pub(crate) use sync::{
+    ClaimGuard, ClaimResult, Claimant, Reentrancy, SyncGuard, SyncOwner, SyncTable,
+};
 
 use std::any::Any;
 use std::fmt;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 
 use crate::attach::QueryDb;
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
@@ -215,8 +216,7 @@ impl<'db> FunctionIngredientRef<'db> {
 
     /// Returns information about the current provisional status of `input`.
     ///
-    /// Is it a provisional value, a poisoned provisional memo, or has it been finalized and in
-    /// which iteration.
+    /// Is it final, or in which iteration was it computed?
     ///
     /// Returns `None` if `input` doesn't exist.
     pub(crate) fn provisional_status(
@@ -248,8 +248,7 @@ trait FunctionIngredient: Send + Sync {
 
     /// Returns information about the current provisional status of `input`.
     ///
-    /// Is it a provisional value, a poisoned provisional memo, or has it been finalized and in
-    /// which iteration.
+    /// Is it final, or in which iteration was it computed?
     ///
     /// Returns `None` if `input` doesn't exist.
     fn provisional_status<'db>(
@@ -455,24 +454,14 @@ where
         &self.sync_table
     }
 
-    /// Returns `final` if the memo has the `verified_final` flag set.
-    ///
-    /// Otherwise, the value is still provisional or the provisional memo has been poisoned. It
-    /// also returns the iteration in which this memo was created (always 0 except for cycle
-    /// heads).
+    /// Returns `Final` if the memo has the `verified_final` flag set. Otherwise returns the
+    /// iteration in which the memo was created (always 0 except for cycle heads).
     fn provisional_status<'db>(
         &'db self,
         zalsa: &'db Zalsa,
         input: Id,
     ) -> Option<ProvisionalStatus<'db>> {
         let memo = self.get_memo(zalsa, input)?;
-
-        if memo.value.is_none() && memo.header.may_be_provisional() {
-            return Some(ProvisionalStatus::Poisoned {
-                iteration: memo.header.revisions.iteration(),
-                verified_at: memo.header.verified_at.load(),
-            });
-        }
 
         Some(memo.header.provisional_status())
     }
@@ -522,23 +511,6 @@ where
 
     fn as_function(&self) -> Option<FunctionIngredientRef<'_>> {
         Some(FunctionIngredientRef::new(self))
-    }
-
-    fn flatten_cycle_head_dependencies(
-        &self,
-        zalsa: &Zalsa,
-        id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        seen: &mut FxHashSet<DatabaseKeyIndex>,
-    ) {
-        flatten_cycle_head_dependencies(
-            self,
-            zalsa,
-            self.database_key_index(id),
-            C::CYCLE_STRATEGY,
-            flattened_input_outputs,
-            seen,
-        );
     }
 
     fn mark_validated_output(
@@ -640,7 +612,7 @@ unsafe fn collect_minimum_serialized_edges(
     visited_edges: &mut FxHashSet<QueryEdge>,
 ) -> bool {
     visited_edges.insert(edge);
-    let mut complete = !memo.header().revisions.is_derived_untracked();
+    let mut complete = memo.header().revisions.can_serialize_dependencies();
     for edge in memo.header().origin().edges() {
         // Avoid cycles and stop at edges that will be serialized directly.
         if visited_edges.contains(&edge) || serialized_edges.contains(&edge) {
@@ -660,80 +632,13 @@ unsafe fn collect_minimum_serialized_edges(
     complete
 }
 
-fn flatten_cycle_head_dependencies(
-    ingredient: &dyn FunctionIngredient,
-    zalsa: &Zalsa,
-    database_key_index: DatabaseKeyIndex,
-    cycle_recovery_strategy: CycleRecoveryStrategy,
-    flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-    seen: &mut FxHashSet<DatabaseKeyIndex>,
-) {
-    let Some(memo) = ingredient.memo(zalsa, database_key_index.key_index()) else {
-        return;
-    };
-
-    let memo_header = memo.header();
-
-    // Only flatten dependencies of provisional queries, because only those
-    // contain cyclic dependencies.
-    if !memo_header.may_be_provisional() {
-        flattened_input_outputs.insert(QueryEdge::input(database_key_index));
-        return;
-    }
-
-    // There's nothing to do if we've visited this query before.
-    if !seen.insert(database_key_index) {
-        return;
-    }
-
-    let inputs = memo_header.origin().inputs();
-
-    match cycle_recovery_strategy {
-        // Queries with cycle handling already flattened their own dependencies when completing
-        // the query. Cycle participants commonly share most of those inputs, often in long
-        // contiguous runs, so compare by ordered index to avoid a hash-table lookup for every
-        // edge. On a mismatch, `insert_full` preserves insertion order and resynchronizes the
-        // expected index.
-        CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            let mut expected_index = 0;
-            for input in inputs.map(QueryEdge::input) {
-                if flattened_input_outputs.get_index(expected_index) == Some(&input) {
-                    expected_index += 1;
-                } else {
-                    let (index, _) = flattened_input_outputs.insert_full(input);
-                    expected_index = index + 1;
-                }
-            }
-        }
-        // For regular queries, recurse
-        CycleRecoveryStrategy::Panic => {
-            for input in inputs {
-                let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
-                ingredient.flatten_cycle_head_dependencies(
-                    zalsa,
-                    input.key_index(),
-                    flattened_input_outputs,
-                    seen,
-                );
-            }
-        }
-    }
-}
-
 impl memo::MemoHeader {
     fn provisional_status(&self) -> ProvisionalStatus<'_> {
-        let iteration = self.revisions.iteration();
-        let verified_at = self.verified_at.load();
-
-        if self.revisions.verified_final.load(Ordering::Relaxed) {
-            ProvisionalStatus::Final {
-                iteration,
-                verified_at,
-            }
+        if !self.may_be_provisional() {
+            ProvisionalStatus::Final
         } else {
             ProvisionalStatus::Provisional {
-                iteration,
-                verified_at,
+                iteration: self.revisions.iteration(),
                 cycle_heads: self.cycle_heads(),
             }
         }
@@ -746,14 +651,6 @@ impl memo::MemoHeader {
     ) {
         self.revisions
             .set_iteration_count(database_key_index, iteration);
-    }
-
-    fn finalize_cycle_head(&self) {
-        self.revisions.verified_final.store(true, Ordering::Release);
-    }
-
-    fn cycle_converged(&self) -> bool {
-        self.revisions.cycle_converged()
     }
 }
 
@@ -822,7 +719,7 @@ mod persistence {
                     let flattened_origin = match memo.header.origin() {
                         QueryOriginRef::Derived(edges)
                         | QueryOriginRef::DerivedUntracked(edges) => {
-                            let mut complete = !memo.header.revisions.is_derived_untracked();
+                            let mut complete = memo.header.revisions.can_serialize_dependencies();
                             for edge in edges {
                                 // SAFETY: Serialization's exclusive storage access prevents database writes.
                                 complete &= unsafe {
@@ -834,7 +731,12 @@ mod persistence {
                                     )
                                 };
                             }
-                            if complete {
+                            if memo.header.revisions.cycle().is_some() {
+                                PersistentQueryOrigin::cyclic(
+                                    ingredient.database_key_index(entry.key_index()),
+                                    flattened_edges.drain(..),
+                                )
+                            } else if complete {
                                 PersistentQueryOrigin::derived(flattened_edges.drain(..))
                             } else {
                                 PersistentQueryOrigin::derived_untracked(flattened_edges.drain(..))

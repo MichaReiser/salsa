@@ -28,14 +28,15 @@
 //! iteration. This can be the computed value itself, or a different value (e.g., a fallback value).
 //!
 //! If the cycle head ever observes that the value returned by `cycle_fn` is the same as the
-//! provisional value from the previous iteration, this cycle has converged. The cycle head will
-//! mark that value as final (by removing itself as cycle head) and return it.
+//! provisional value from the previous iteration, and every result of this iteration was computed
+//! from values that this iteration computed again, the cycle has converged. The cycle head will mark
+//! its value as final (by removing itself as cycle head) and return it.
 //!
-//! Other queries in the cycle will still have provisional values recorded, but those values should
-//! now also be considered final! We don't eagerly walk the entire cycle to mark them final.
-//! Instead, we wait until the next time that provisional value is read, and then we check if all
-//! of its cycle heads have a final result, in which case it, too, can be marked final. (This is
-//! implemented in `shallow_verify_memo` and `validate_provisional`.)
+//! Every provisional result links to the provisional results that it was computed from, see
+//! [`revisions`]. The links tell which results of the other queries belong to the last iteration. Those
+//! are final now, too. Their memos are marked as final the next time that they're read. In a later
+//! revision, all of them are valid together or not at all, because `qb` and `qc` also depend on what
+//! `qa` read after they returned.
 //!
 //! In nested cycle cases, the inner cycles are iterated as part of the outer cycle iteration. This helps
 //! to significantly reduce the number of iterations needed to reach a fixpoint. For nested cycles,
@@ -44,13 +45,15 @@
 //! an inner head's memo leaves the transfer in place. If the query must run, it first detaches its lock
 //! so the outer head cannot transfer or release a running query.
 
+pub(crate) mod revisions;
+
 use std::iter::FusedIterator;
 use thin_vec::{ThinVec, thin_vec};
 
+use crate::Id;
 use crate::hash::FxIndexMap;
 use crate::key::DatabaseKeyIndex;
-use crate::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use crate::{Id, Revision};
+use crate::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The maximum number of times we'll fixpoint-iterate before panicking.
 ///
@@ -84,10 +87,8 @@ pub enum CycleRecoveryStrategy {
 /// fixpoint iteration is enabled for that query), and then is responsible for re-iterating the
 /// cycle until it converges.
 #[derive(Debug)]
-#[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 pub struct CycleHead {
     pub(crate) database_key_index: DatabaseKeyIndex,
-    #[cfg_attr(feature = "persistence", serde(skip))]
     pub(crate) iteration: AtomicIterationStamp,
 
     /// Marks a cycle head as removed within its `CycleHeads` container.
@@ -97,7 +98,6 @@ pub struct CycleHead {
     /// head from the `CycleHeads` container, because the query might now depend on fewer cycles
     /// (in case of conditional dependencies). However, we can't actually remove the cycle head
     /// within `fetch_cold_cycle` because we only have a readonly memo. That's what `removed` is used for.
-    #[cfg_attr(feature = "persistence", serde(skip))]
     removed: AtomicBool,
 }
 
@@ -105,7 +105,7 @@ impl CycleHead {
     pub const fn new(database_key_index: DatabaseKeyIndex, iteration: IterationStamp) -> Self {
         Self {
             database_key_index,
-            iteration: AtomicIterationStamp(AtomicU16::new(iteration.0)),
+            iteration: AtomicIterationStamp(AtomicU32::new(iteration.to_bits())),
             removed: AtomicBool::new(false),
         }
     }
@@ -121,53 +121,66 @@ impl Clone for CycleHead {
     }
 }
 
-/// A stamp combining the fixpoint iteration with the within-revision cancellation count.
+/// A stamp combining the fixpoint iteration with how often a panic or cancellation interrupted
+/// iterating a cycle in this revision. Including both ensures that provisional memos created before an
+/// interruption aren't reused afterwards. The interruption count resets on a new revision.
 ///
-/// The lower byte stores the fixpoint iteration and the upper byte stores the number of global
-/// cancellations in the current revision. Including both ensures that provisional memos created
-/// before a cancellation aren't reused afterwards. The cancellation count resets on a new revision.
-///
-/// Within a revision, stamps are ordered first by cancellation count and then by fixpoint
-/// iteration. Stamps created after a cancellation compare greater than stamps created before it.
+/// Within a revision, stamps are ordered first by interruption count and then by fixpoint
+/// iteration. Stamps created after an interruption compare greater than stamps created before it.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
-pub struct IterationStamp(u16);
+pub struct IterationStamp {
+    interruption_count: u16,
+    iteration: u8,
+}
 
 impl IterationStamp {
-    const fn new(iteration: u8, cancellation_count: u8) -> Self {
-        Self(u16::from_le_bytes([iteration, cancellation_count]))
+    pub(crate) const fn initial(interruption_count: u16) -> Self {
+        Self {
+            interruption_count,
+            iteration: 0,
+        }
     }
 
-    pub(crate) const fn initial(cancellation_count: u8) -> Self {
-        Self::new(0, cancellation_count)
+    pub(crate) const fn interruption_count(self) -> u16 {
+        self.interruption_count
     }
 
     pub(crate) const fn is_default(self) -> bool {
-        self.0 == 0
+        self.interruption_count == 0 && self.iteration == 0
     }
 
     pub(crate) const fn is_initial_iteration(self) -> bool {
-        self.iteration() == 0
+        self.iteration == 0
     }
 
     pub(crate) const fn increment_iteration(self) -> Option<Self> {
-        let next = Self(self.0 + 1);
-        if next.iteration() <= MAX_ITERATIONS {
-            Some(next)
+        if self.iteration < MAX_ITERATIONS {
+            Some(Self {
+                iteration: self.iteration + 1,
+                ..self
+            })
         } else {
             None
         }
     }
 
     pub(crate) const fn iteration_as_u32(self) -> u32 {
-        self.iteration() as u32
-    }
-
-    pub(crate) const fn cancellation_count(self) -> u8 {
-        self.0.to_le_bytes()[1]
+        self.iteration as u32
     }
 
     pub(crate) const fn iteration(self) -> u8 {
-        self.0.to_le_bytes()[0]
+        self.iteration
+    }
+
+    const fn to_bits(self) -> u32 {
+        (self.interruption_count as u32) << 8 | self.iteration as u32
+    }
+
+    const fn from_bits(bits: u32) -> Self {
+        Self {
+            interruption_count: (bits >> 8) as u16,
+            iteration: bits as u8,
+        }
     }
 }
 
@@ -175,43 +188,31 @@ impl std::fmt::Debug for IterationStamp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IterationStamp")
             .field("iteration", &self.iteration())
-            .field("cancellation", &self.cancellation_count())
+            .field("interruption_count", &self.interruption_count)
             .finish()
     }
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct AtomicIterationStamp(AtomicU16);
+pub(crate) struct AtomicIterationStamp(AtomicU32);
 
 impl AtomicIterationStamp {
     pub(crate) fn load(&self) -> IterationStamp {
-        IterationStamp(self.0.load(Ordering::Relaxed))
-    }
-
-    pub(crate) fn load_mut(&mut self) -> IterationStamp {
-        IterationStamp(*self.0.get_mut())
+        IterationStamp::from_bits(self.0.load(Ordering::Relaxed))
     }
 
     pub(crate) fn store_iteration(&self, iteration: IterationStamp) {
-        debug_assert_eq!(
-            self.load().cancellation_count(),
-            iteration.cancellation_count()
-        );
-        self.0.store(iteration.0, Ordering::Release);
+        self.0.store(iteration.to_bits(), Ordering::Release);
     }
 
     pub(crate) fn set_iteration(&mut self, iteration: IterationStamp) {
-        debug_assert_eq!(
-            self.load_mut().cancellation_count(),
-            iteration.cancellation_count()
-        );
-        *self.0.get_mut() = iteration.0;
+        *self.0.get_mut() = iteration.to_bits();
     }
 }
 
 impl From<IterationStamp> for AtomicIterationStamp {
     fn from(iteration: IterationStamp) -> Self {
-        AtomicIterationStamp(iteration.0.into())
+        AtomicIterationStamp(iteration.to_bits().into())
     }
 }
 
@@ -406,12 +407,8 @@ impl CycleHeads {
             existing.iteration = iteration.into();
             true
         } else {
-            let existing_iteration = existing.iteration.load_mut();
-            assert_eq!(
-                existing_iteration, iteration,
-                "Can't merge cycle heads {:?} with different iterations ({existing_iteration:?}, {iteration:?})",
-                existing.database_key_index
-            );
+            // A nested head can iterate between two reads. Keep either stamp: the query depends on both
+            // values, and the cycle only converges once all queries used the same one.
             false
         }
     }
@@ -419,37 +416,6 @@ impl CycleHeads {
     #[cfg(feature = "salsa_unstable")]
     pub(crate) fn allocation_size(&self) -> usize {
         std::mem::size_of_val(self.0.as_slice())
-    }
-}
-
-#[cfg(feature = "persistence")]
-impl serde::Serialize for CycleHeads {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeSeq;
-
-        let mut seq = serializer.serialize_seq(None)?;
-        for e in self {
-            if e.removed.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            seq.serialize_element(e)?;
-        }
-        seq.end()
-    }
-}
-
-#[cfg(feature = "persistence")]
-impl<'de> serde::Deserialize<'de> for CycleHeads {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let vec: ThinVec<CycleHead> = serde::Deserialize::deserialize(deserializer)?;
-        Ok(CycleHeads(vec))
     }
 }
 
@@ -552,31 +518,7 @@ impl Cycle<'_> {
 pub enum ProvisionalStatus<'db> {
     Provisional {
         iteration: IterationStamp,
-        verified_at: Revision,
         cycle_heads: &'db CycleHeads,
     },
-    /// A provisional memo whose value was cleared while unwinding from a panic.
-    Poisoned {
-        iteration: IterationStamp,
-        verified_at: Revision,
-    },
-    Final {
-        iteration: IterationStamp,
-        verified_at: Revision,
-    },
-}
-
-impl<'db> ProvisionalStatus<'db> {
-    pub(crate) fn cycle_heads(&self) -> &'db CycleHeads {
-        match self {
-            ProvisionalStatus::Provisional { cycle_heads, .. } => cycle_heads,
-            ProvisionalStatus::Poisoned { .. } | ProvisionalStatus::Final { .. } => {
-                empty_cycle_heads()
-            }
-        }
-    }
-
-    pub(crate) const fn is_provisional(&self) -> bool {
-        matches!(self, ProvisionalStatus::Provisional { .. })
-    }
+    Final,
 }

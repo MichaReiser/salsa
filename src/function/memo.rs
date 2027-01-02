@@ -3,6 +3,7 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+use crate::cycle::revisions::CycleRevisionsRef;
 use crate::cycle::{CycleHeads, empty_cycle_heads};
 use crate::function::{Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
@@ -63,10 +64,14 @@ impl<C: Configuration> IngredientImpl<C> {
         memo_ingredient_index: MemoIngredientIndex,
     ) {
         let map = |memo: &mut Memo<C>| {
-            if memo.header.can_evict_value() {
-                // Set the memo value to `None`.
-                memo.value = None;
+            if !memo.header.can_evict_value() {
+                return;
             }
+            // The queries in a cycle can only be computed together.
+            if memo.header.revisions.is_cyclic() {
+                return;
+            }
+            memo.value = None;
         };
 
         table.map_memo(memo_ingredient_index, map)
@@ -139,7 +144,7 @@ impl<'memo> ErasedMemo<'memo> {
 
     /// Returns the configuration-independent header without a table lookup.
     #[inline(always)]
-    pub(super) fn header(self) -> &'memo MemoHeader {
+    pub(crate) fn header(self) -> &'memo MemoHeader {
         // SAFETY: `data` points to the base address of a `Memo` allocation valid for `'memo`, with
         // spatial provenance covering the allocation, and `Memo::header` has offset zero.
         unsafe { self.data.cast::<MemoHeader>().as_ref() }
@@ -174,16 +179,53 @@ impl<'memo> ErasedMemo<'memo> {
 }
 
 #[derive(Debug)]
-pub(super) struct MemoHeader {
+pub(crate) struct MemoHeader {
     /// Last revision when this memo was verified; this begins
     /// as the current revision.
-    pub(super) verified_at: AtomicRevision,
+    pub(crate) verified_at: AtomicRevision,
 
     /// Revision information
     pub(super) revisions: QueryRevisions,
 }
 
 impl MemoHeader {
+    #[inline]
+    pub(crate) fn mark_final_if_finalized(&self) {
+        if self.may_be_provisional()
+            && self
+                .revisions
+                .cycle()
+                .is_some_and(|revisions| revisions.is_finalized())
+        {
+            self.make_final();
+        }
+    }
+
+    /// Makes the memo final if `assigned_by` assigned it, because the cycle of that query converged. The
+    /// memo can come from an earlier iteration, if the last one didn't create the struct again.
+    pub(crate) fn finalize_assigned(&self, assigned_by: DatabaseKeyIndex) {
+        if self.may_be_provisional()
+            && matches!(self.origin(), QueryOriginRef::Assigned(by) if by == assigned_by)
+        {
+            self.make_final();
+        }
+    }
+
+    fn make_final(&self) {
+        self.revisions.verified_final.store(true, Ordering::Release);
+    }
+
+    /// Makes a provisional memo unusable if a panic or cancellation interrupted iterating the cycle.
+    /// Otherwise, a participant could still read it when the cycle starts over.
+    pub(super) fn discard(&self) {
+        debug_assert!(self.may_be_provisional());
+        self.verified_at.store(Revision::max());
+    }
+
+    pub(crate) fn cycle(&self) -> Option<CycleRevisionsRef<'_>> {
+        self.revisions.cycle()
+    }
+
     fn new(revision_now: Revision, revisions: QueryRevisions) -> Self {
         debug_assert!(
             !revisions.verified_final.load(Ordering::Relaxed) || revisions.cycle_heads().is_empty(),
@@ -210,7 +252,7 @@ impl MemoHeader {
 
     /// True if this may be a provisional cycle-iteration result.
     #[inline]
-    pub(super) fn may_be_provisional(&self) -> bool {
+    pub(crate) fn may_be_provisional(&self) -> bool {
         self.revisions.may_be_provisional()
     }
 
@@ -321,9 +363,12 @@ impl<C: Configuration> Memo<C> {
 
     /// Returns `true` if this memo should be serialized.
     pub(super) fn should_serialize(&self) -> bool {
-        // TODO: Serialization is a good opportunity to prune old query results based on
-        // the `verified_at` revision.
-        self.value.is_some() && !self.header.may_be_provisional()
+        if self.value.is_none() {
+            return false;
+        }
+        // The cycle can have converged since somebody last read this memo.
+        self.header.mark_final_if_finalized();
+        !self.header.may_be_provisional()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {
