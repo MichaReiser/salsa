@@ -1059,7 +1059,7 @@ where
         edge: QueryEdge,
         serialized_edges: &mut FxIndexSet<QueryEdge>,
         _visited_edges: &mut FxHashSet<QueryEdge>,
-    ) {
+    ) -> bool {
         if C::PERSIST && C::REVISIONS != IMMORTAL {
             // If the interned struct is being persisted, it may be reachable through transitive queries.
             // Additionally, interned struct dependencies are impure in that garbage collection can
@@ -1070,6 +1070,7 @@ where
         }
 
         // Otherwise, the dependency is covered by the base inputs.
+        true
     }
 
     fn flatten_cycle_head_dependencies(
